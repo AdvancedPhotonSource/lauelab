@@ -1,0 +1,88 @@
+name: Build release distributions
+on:
+  workflow_call:
+  pull_request:
+    paths:
+      - 'pyproject.toml'
+      - 'CMakeLists.txt'
+      - 'src/lauelab/indexing/src/**'
+      - 'src/lauelab/reconstruct/source/**'
+      - '.github/scripts/**'
+      - '.github/workflows/wheel.yml'
+      - '.github/workflows/release.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'pyproject.toml'
+      - 'CMakeLists.txt'
+      - 'src/lauelab/indexing/src/**'
+      - 'src/lauelab/reconstruct/source/**'
+      - '.github/scripts/**'
+      - '.github/workflows/wheel.yml'
+      - '.github/workflows/release.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v5.0.1
+      - run: |
+          python3 -m venv "$RUNNER_TEMP/tools"
+          echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/tools/bin/pip" install cibuildwheel==4.3.5 build==1.6.1
+      - run: python -m build --sdist --outdir dist
+      - run: python -m cibuildwheel --output-dir dist
+      - run: python .github/scripts/inspect_artifacts.py dist --release
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: distributions
+          path: dist/
+          if-no-files-found: error
+
+  # The wheel is built against one C library and runs against others: install it
+  # on the oldest supported glibc (AlmaLinux 8, as RHEL 8), on AlmaLinux 9 (as
+  # RHEL 9) and on a current Ubuntu, and run the whole suite there. Each Python
+  # version runs once, because the wheel has no compiled Python extension.
+  install:
+    name: Install on ${{ matrix.image || matrix.runner }}, Python ${{ matrix.python }}
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, image: 'almalinux:8', python: '3.12'}
+          - {runner: ubuntu-24.04, image: 'almalinux:9', python: '3.13'}
+          - {runner: ubuntu-24.04, image: '', python: '3.14'}
+    container: ${{ matrix.image }}
+    env:
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - name: Install native test tools
+        run: |
+          if command -v apt-get >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y gcc libc6-dev valgrind
+          else
+            dnf install -y gcc valgrind git tar gzip util-linux
+          fi
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v5.0.1
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: distributions
+          path: dist
+      - uses: astral-sh/setup-uv@1e862dfacbd1d6d858c55d9b792c756523627244  # v7.1.4
+        with:
+          version: "0.12.5"
+          enable-cache: false
+      - name: Test the installed wheel
+        run: |
+          uv venv --seed --python '${{ matrix.python }}' --managed-python /tmp/test-env
+          . /tmp/test-env/bin/activate
+          wheel=$(echo dist/*.whl)
+          python -m pip install --index-url https://pypi.org/simple "lauelab[test] @ file://$PWD/$wheel"
+          bash .github/scripts/test-wheel.sh

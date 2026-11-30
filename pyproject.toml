@@ -1,17 +1,18 @@
 [build-system]
-requires = ["scikit-build-core>=0.10", "patchelf>=0.17; platform_system == 'Linux'"]
+requires = ["scikit-build-core>=0.11", "patchelf>=0.17; platform_system == 'Linux'"]
 build-backend = "scikit_build_core.build"
 
 [project]
 name = "lauelab"
-version = "0.1.0"
+version = "0.2.0"
 description = "A package for Laue diffraction analysis including indexing and reconstruction"
 readme = "README.md"
 # Argonne BSD-style terms (LICENSE); the native code includes MINPACK routines
 # under the MINPACK copyright notice (src/lauelab/indexing/src/minpack/).
 license = "LicenseRef-UChicago-Argonne-BSD AND Minpack"
 license-files = ["LICENSE", "src/lauelab/indexing/src/minpack/CopyrightMINPACK.txt"]
-requires-python = ">=3.11,<3.14"
+requires-python = ">=3.12"
+keywords = ["Laue diffraction", "X-ray crystallography", "orientation indexing", "wire-scan reconstruction"]
 authors = [
     {name = "Advanced Photon Source"},
 ]
@@ -20,9 +21,9 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Programming Language :: C",
     "Topic :: Scientific/Engineering :: Physics",
 ]
@@ -31,16 +32,19 @@ dependencies = [
     "cffi>=1.15.0",
     "h5py>=3.0",
     "numpy>=2.0",
-    "scipy>=1.13",
+    "scipy>=1.18",
     "pandas>=2.0",
     "plotly>=6.0",
 ]
 
 [project.urls]
+Documentation = "https://advancedphotonsource.github.io/lauelab/"
+Issues = "https://github.com/AdvancedPhotonSource/lauelab/issues"
+Changelog = "https://github.com/AdvancedPhotonSource/lauelab/blob/main/CHANGELOG.md"
 Repository = "https://github.com/AdvancedPhotonSource/lauelab"
 
 [project.optional-dependencies]
-test = ["pytest>=7.0", "pyyaml>=5.4"]
+test = ["pytest>=7.0", "pyyaml>=5.4", "ipykernel"]
 docs = [
     "myst-parser>=4.0",
     "sphinx-llms-txt>=0.7",
@@ -85,3 +89,20 @@ markers = [
     "integration: marks tests as integration tests that require compiled executables (deselect with '-m \"not integration\"')",
     "slow: marks tests that process large local fixtures (deselect with '-m \"not slow\"')",
 ]
+
+[tool.cibuildwheel]
+build = "cp312-manylinux_x86_64"
+test-extras = ["test"]
+test-command = "bash {project}/.github/scripts/test-wheel.sh"
+
+[tool.cibuildwheel.linux]
+archs = ["x86_64"]
+manylinux-x86_64-image = "manylinux_2_28"
+before-all = """
+dnf install -y valgrind zlib-devel &&
+/opt/python/cp312-cp312/bin/python -m venv /opt/laue-repair &&
+/opt/laue-repair/bin/pip install auditwheel==6.8.2 wheel==0.48.0 cmake==3.31.10 ninja==1.13.2 &&
+PATH=/opt/laue-repair/bin:$PATH bash {project}/.github/scripts/build-hdf5.sh /opt/laue-hdf5
+"""
+environment = { HDF5_ROOT = "/opt/laue-hdf5", CMAKE_ARGS = "-DLAUE_RELEASE_WHEEL=ON", CMAKE_BUILD_PARALLEL_LEVEL = "8", OMP_NUM_THREADS = "2", OPENBLAS_NUM_THREADS = "1" }
+repair-wheel-command = "PATH=/opt/laue-repair/bin:$PATH bash {project}/.github/scripts/repair-wheel.sh {wheel} {dest_dir}"

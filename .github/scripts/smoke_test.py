@@ -37,12 +37,12 @@ def main() -> int:
     failures = 0
     for exe in executables:
         run = subprocess.run([exe], capture_output=True, text=True, timeout=30)
-        ok = bool(run.stdout.strip() or run.stderr.strip())
+        ok = run.returncode in (0, 1) and bool(run.stdout.strip() or run.stderr.strip())
         print(f"{exe.rsplit('/', 1)[-1]}: exit {run.returncode}, usage text: {ok}")
         failures += not ok
     native = [str(bin_dir / "liblaue.so")] + executables
     for f in native:
-        dyn = subprocess.run(["readelf", "-d", f], capture_output=True, text=True).stdout
+        dyn = subprocess.run(["readelf", "-d", f], check=True, capture_output=True, text=True).stdout
         entries = [line.split("[", 1)[1].rstrip("]") for line in dyn.splitlines() if "RPATH" in line or "RUNPATH" in line]
         for entry in entries:
             for part in entry.split(":"):

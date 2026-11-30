@@ -3,11 +3,15 @@
 """Laue diffraction indexing, analysis, visualization, and reconstruction."""
 
 from importlib import import_module
+from importlib.metadata import version as _version
 from types import ModuleType
 
 from ._publish import partial_path, publish_file
 
+__version__ = _version("lauelab")
+
 __all__ = [
+    "__version__",
     "analysis", "calibration", "indexing", "is_results_file", "partial_path", "publish_file",
     "reconstruct", "strain", "visualization",
 ]
