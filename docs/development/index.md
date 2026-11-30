@@ -126,7 +126,7 @@ A code block that demonstrates exact output must have a test that checks that ou
 
 `.github/workflows/ci.yml` runs on every pull request and push to `main`. The job installs Valgrind and the package from a clean checkout on Ubuntu with Python 3.12, runs the test suite with `--require-native`, builds the documentation with warnings as errors, builds the sdist and wheel, and checks their contents with `.github/scripts/inspect_artifacts.py`. It then replaces the source installation with the wheel in the same Conda environment and runs `.github/scripts/smoke_test.py` from outside the checkout. Finally, it removes `liblaue.so` from the installed package and confirms that the test gate fails.
 
-The workflow does not publish or keep build artifacts.
+A pull request or push to `main` that changes native sources or packaging also runs `.github/workflows/wheel.yml`. It builds the sdist and the manylinux wheel, runs the suite against the wheel in the build container, then installs the wheel on Ubuntu 22.04 and 24.04 and AlmaLinux 8 and 9 with Python 3.12, 3.13 and 3.14 and runs the suite on each. See [Release to PyPI](release.md) for the publishing procedure.
 
 ## Publish the site
 
@@ -142,6 +142,7 @@ See [Q-distribution HDF5 format](energy-format.md) for profile arrays, settings 
 :hidden:
 :maxdepth: 1
 
+release
 hdf5-conventions
 reconstruction-scan-format
 reconstruction-scan-protocol

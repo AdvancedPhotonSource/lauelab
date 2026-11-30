@@ -9,7 +9,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 project(lauelab
-  VERSION 0.1.0
+  VERSION 0.2.0
   DESCRIPTION "Native components for Laue diffraction analysis"
   LANGUAGES C)
 
@@ -30,7 +30,7 @@ set(LAUE_INSTALL_RPATH "$ORIGIN/../../../../.."
 # ---------------------------------------------------------------------------
 # Global compile settings (numerical contract: -O2, SSE2 baseline, no fast-math)
 # ---------------------------------------------------------------------------
-if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
   message(FATAL_ERROR "lauelab currently supports Linux x86-64 only (got ${CMAKE_SYSTEM_PROCESSOR})")
 endif()
 if(NOT CMAKE_C_COMPILER_ID STREQUAL "GNU")
@@ -54,6 +54,10 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 # install-time relink or CMake-generated build RPATH. A toolchain can append
 # its own prefix; conda-forge GCC can add <prefix>/lib, but this project does
 # not add that absolute entry.
+option(LAUE_RELEASE_WHEEL "Let auditwheel set the installed library search paths" OFF)
+if(LAUE_RELEASE_WHEEL)
+  set(LAUE_INSTALL_RPATH "")
+endif()
 set(CMAKE_SKIP_BUILD_RPATH OFF)
 set(CMAKE_BUILD_WITH_INSTALL_RPATH ON)
 set(CMAKE_INSTALL_RPATH_USE_LINK_PATH OFF)
@@ -186,7 +190,7 @@ set_target_properties(laue PROPERTIES
 target_compile_definitions(laue PRIVATE LIBLAUE_BUILD)
 target_compile_options(laue PRIVATE -ffunction-sections -fdata-sections)
 target_link_options(laue PRIVATE -Wl,--gc-sections -Wl,--exclude-libs,ALL)
-target_include_directories(laue PRIVATE ${LIBLAUE_SRC} ${PIXELS2QS_SRC} ${PEAKSEARCH_SRC} ${EULER_SRC} ${MINPACK_SRC})
+target_include_directories(laue PRIVATE ${LIBLAUE_SRC} ${PIXELS2QS_SRC} ${PEAKSEARCH_SRC} ${EULER_SRC} ${MINPACK_SRC} ${HDF5_C_INCLUDE_DIRS} ${HDF5_INCLUDE_DIRS})
 target_link_libraries(laue PRIVATE laue_common_flags OpenMP::OpenMP_C m)
 if(LAUE_IPO_SUPPORTED)
   set_property(TARGET laue PROPERTY INTERPROCEDURAL_OPTIMIZATION ON)

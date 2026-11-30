@@ -3,7 +3,7 @@
    Memcheck:Leak
    match-leak-kinds: reachable
    ...
-   obj:*/libgomp.so*
+   obj:*/libgomp*.so*
 }
 {
    libgomp-thread-pool

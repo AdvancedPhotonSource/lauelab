@@ -1,0 +1,55 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      environment: ${{ steps.check.outputs.environment }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v5.0.1
+      - id: check
+        run: |
+          python3 - <<'PY'
+          import os, re, tomllib
+          from pathlib import Path
+          version = tomllib.loads(Path('pyproject.toml').read_text())['project']['version']
+          if not re.fullmatch(r'\d+\.\d+\.\d+(?:rc\d+)?', version):
+              raise SystemExit(f'Expected a final or release candidate version, got {version}')
+          if os.environ['GITHUB_REF_TYPE'] == 'tag' and os.environ['GITHUB_REF_NAME'] != 'v' + version:
+              raise SystemExit(f'Tag must equal v{version}')
+          testing = os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch' or 'rc' in version
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print('environment=' + ('testpypi' if testing else 'pypi'), file=output)
+          PY
+
+  # Builds the sdist and the wheel, tests the wheel in the build container and
+  # installs it on every system and Python version of the install matrix.
+  build:
+    needs: version
+    uses: ./.github/workflows/wheel.yml
+
+  publish:
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+    environment:
+      name: ${{ needs.version.outputs.environment }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: distributions
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@ed0c53931b1dc9bd32cbe73a98c7f6766f8a527e  # v1.13.0
+        if: needs.version.outputs.environment == 'testpypi'
+        with:
+          repository-url: https://test.pypi.org/legacy/
+      - uses: pypa/gh-action-pypi-publish@ed0c53931b1dc9bd32cbe73a98c7f6766f8a527e  # v1.13.0
+        if: needs.version.outputs.environment == 'pypi'

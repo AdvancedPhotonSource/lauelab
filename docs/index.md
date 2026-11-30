@@ -24,7 +24,7 @@ acknowledgments
 
 ## Start here
 
-Install the package from source, then follow one frame through indexing, visualization, and optional reflection simulation.
+Install the package, then follow one frame through indexing, visualization, and optional reflection simulation.
 
 - [Install lauelab](installation.md)
 - [Index your first frame](quickstart.md)

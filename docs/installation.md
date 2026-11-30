@@ -1,16 +1,16 @@
 # Installation
 
-During alpha development, install `lauelab` from source in the Conda environment supplied by this repository. `python -m pip install .` compiles the native indexing library and command-line programs with CMake, then installs the Python package. The project does not publish prebuilt wheels or Conda packages.
+## Install from PyPI
 
-Pip can create a temporary wheel while it installs the source tree. This is part of the build process and does not avoid native compilation. Wheels created with `python -m build` are development artifacts. They require compatible native libraries and are not supported outside the environment used to build them.
+```console
+$ python -m pip install lauelab
+```
 
-## Supported platforms
+The wheel supports Linux x86-64 with glibc 2.28 or later. It contains the native indexing and reconstruction library, four CPU programs, HDF5 and the GCC OpenMP runtime. Pip installs the Python dependencies. The release matrix covers CPython 3.12 through 3.14. Later Python releases require compatible dependencies and release testing.
 
-- Linux x86-64 with GCC.
-- Python 3.11, 3.12, or 3.13. The maintained environment uses Python 3.12.
-- NumPy 2.0 or later.
+Check the installed distribution version with `python -c "import lauelab; print(lauelab.__version__)"`. See [Verify the installation](#verify-the-installation) to check the native files.
 
-macOS, Windows, Linux ARM, and Clang are not supported.
+When there is no compatible wheel, pip attempts to build the source distribution. This requires the toolchain below. The CMake build supports Linux x86-64 only and reports a platform error on other systems. For development or a custom Linux build, use the conda environment supplied in the repository.
 
 ## Native dependencies
 
@@ -31,9 +31,9 @@ Running the complete native memory regression test also requires Valgrind and a 
 
 CUDA is not required. See [GPU reconstruction](#gpu-reconstruction).
 
-## Install with conda (recommended)
+## Build from source with conda
 
-Use this path at APS and for alpha testing. `environment.yml` provides the compiler and native libraries from conda-forge. Build, install, and run `lauelab` in this environment so the native programs can load the same HDF5 libraries.
+Use this path for development and installations that need local native libraries. `environment.yml` provides the compiler and native libraries from conda-forge. Build, install, and run `lauelab` in this environment so the native programs can load the same HDF5 libraries.
 
 1. Clone the repository:
 
@@ -67,7 +67,7 @@ $ jupyter lab
 
 Select `Python (laue-analysis)` in JupyterLab. Plotly figures display inline when you call `figure.show()`. The custom Matplotlib example in the [visualization guide](guides/visualization.md) requires `matplotlib`, which the maintained environment also includes.
 
-## Install with a virtual environment
+## Build from source in a virtual environment
 
 Use this path on a Linux system that already provides the native dependencies, for example through the distribution package manager or HPC environment modules.
 
@@ -122,7 +122,7 @@ The second command loads a private module only as an installation check. Do not 
 
 ## What the build produces
 
-A default installation builds all of these:
+A source installation builds all of these:
 
 | Component | Location in the installed package | Required |
 | --- | --- | --- |

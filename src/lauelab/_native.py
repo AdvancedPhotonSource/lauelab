@@ -8,8 +8,7 @@ from os import fspath
 from cffi import FFI
 
 ffi = FFI()
-ffi.cdef(
-    """
+_CDEF = """
     typedef struct laue_geometry laue_geometry;
     typedef struct laue_crystal laue_crystal;
     typedef struct laue_recon laue_recon;
@@ -91,7 +90,7 @@ ffi.cdef(
     void laue_frame_result_free(laue_frame_result *);
     const char *laue_version(void);
     """
-)
+ffi.cdef(_CDEF)
 
 
 def _load_library():
