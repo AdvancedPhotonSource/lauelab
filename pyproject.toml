@@ -93,7 +93,7 @@ markers = [
 [tool.cibuildwheel]
 build = "cp312-manylinux_x86_64"
 test-extras = ["test"]
-test-command = "cd {project} && python -m pytest -q -rs --strict-markers --require-native && python -I .github/scripts/smoke_test.py"
+test-command = "bash {project}/.github/scripts/test-wheel.sh"
 
 [tool.cibuildwheel.linux]
 archs = ["x86_64"]
