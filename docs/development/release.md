@@ -17,7 +17,7 @@ In the GitHub repository settings, enable Actions, allow the actions in the rele
 ## Prepare and verify a release
 
 1. Set the static project version in `pyproject.toml` (for example, `0.2.0rc1`). Set CMake's numeric project version to the same major, minor and patch numbers. Update `CHANGELOG.md`, review the changes and merge them. The native version stored in result files has a separate compatibility contract.
-2. Tag the reviewed commit with the exact project version prefixed by `v`, for example `git tag -a v0.2.0rc1 -m v0.2.0rc1`, then `git push origin v0.2.0rc1`. The workflow checks the version, builds the sdist and wheel, runs the native tests in the build container, and installs the wheel on Ubuntu 22.04 and 24.04 and AlmaLinux 8 and 9 for every listed Python version.
+2. Tag the reviewed commit with the exact project version prefixed by `v`, for example `git tag -a v0.2.0rc1 -m v0.2.0rc1`, then `git push origin v0.2.0rc1`. The workflow checks the version, builds the sdist and wheel, runs the native tests in the build container, and installs the wheel on AlmaLinux 8 and 9 and Ubuntu 24.04, each with one of the supported Python versions.
 3. Review all checks and approve the TestPyPI deployment. Download the candidate in a fresh environment, using TestPyPI only for lauelab. Install the downloaded wheel with its dependencies from the normal PyPI index:
 
    ```console

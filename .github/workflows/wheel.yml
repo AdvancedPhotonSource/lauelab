@@ -43,21 +43,21 @@ jobs:
           if-no-files-found: error
 
   # The wheel is built against one C library and runs against others: install it
-  # on old and new Ubuntu and RHEL-family systems and run the whole suite there.
+  # on the oldest supported glibc (AlmaLinux 8, as RHEL 8), on AlmaLinux 9 (as
+  # RHEL 9) and on a current Ubuntu, and run the whole suite there. Each Python
+  # version runs once, because the wheel has no compiled Python extension.
   install:
-    name: Install on ${{ matrix.target.image || matrix.target.runner }}, Python ${{ matrix.python }}
+    name: Install on ${{ matrix.image || matrix.runner }}, Python ${{ matrix.python }}
     needs: build
-    runs-on: ${{ matrix.target.runner }}
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - {runner: ubuntu-22.04, image: ''}
-          - {runner: ubuntu-24.04, image: ''}
-          - {runner: ubuntu-24.04, image: 'almalinux:8'}
-          - {runner: ubuntu-24.04, image: 'almalinux:9'}
-        python: ['3.12', '3.13', '3.14']
-    container: ${{ matrix.target.image }}
+        include:
+          - {runner: ubuntu-24.04, image: 'almalinux:8', python: '3.12'}
+          - {runner: ubuntu-24.04, image: 'almalinux:9', python: '3.13'}
+          - {runner: ubuntu-24.04, image: '', python: '3.14'}
+    container: ${{ matrix.image }}
     env:
       OMP_NUM_THREADS: '2'
       OPENBLAS_NUM_THREADS: '1'
