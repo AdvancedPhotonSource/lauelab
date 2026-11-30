@@ -46,7 +46,9 @@ License: GPL-3.0-or-later WITH GCC-exception-3.1 (COPYING3 and COPYING.RUNTIME).
 TEXT
 # Repair adds code to this distribution. Describe it in the wheel metadata
 # before wheel pack regenerates RECORD, including hashes for the new notices.
-sed -i '/^License-Expression:/s/$/ AND HDF5 AND LicenseRef-HDF5-LBNL AND (GPL-3.0-or-later WITH GCC-exception-3.1)/' "$info/METADATA"
+# SPDX has the identifier HDF5, but tools older than packaging 26, such as the
+# twine of the publishing action, reject it; a LicenseRef is valid for all.
+sed -i '/^License-Expression:/s/$/ AND LicenseRef-HDF5 AND LicenseRef-HDF5-LBNL AND (GPL-3.0-or-later WITH GCC-exception-3.1)/' "$info/METADATA"
 for file in "$licenses"/*; do
     sed -i "/^License-Expression:/a License-File: bundled/$(basename "$file")" "$info/METADATA"
 done

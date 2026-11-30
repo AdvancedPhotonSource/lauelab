@@ -36,6 +36,13 @@ jobs:
       - run: python -m build --sdist --outdir dist
       - run: python -m cibuildwheel --output-dir dist
       - run: python .github/scripts/inspect_artifacts.py dist --release
+      # The publishing action checks the metadata with an older packaging than
+      # the build uses, and older versions know fewer licence identifiers. Check
+      # with the oldest packaging that reads licence expressions.
+      - run: |
+          python3 -m venv "$RUNNER_TEMP/check"
+          "$RUNNER_TEMP/check/bin/pip" install twine==6.1.0 packaging==24.2
+          "$RUNNER_TEMP/check/bin/twine" check --strict dist/*
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: distributions

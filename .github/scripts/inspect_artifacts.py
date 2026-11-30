@@ -96,7 +96,7 @@ def check_wheel(path: Path, require_release: bool = False,
     if release:
         expected.update("bundled/" + n for n in (
             "components.txt", "HDF5.txt", "HDF5-LBNL.txt", "COPYING3", "COPYING.RUNTIME"))
-        expression += " AND HDF5 AND LicenseRef-HDF5-LBNL AND (GPL-3.0-or-later WITH GCC-exception-3.1)"
+        expression += " AND LicenseRef-HDF5 AND LicenseRef-HDF5-LBNL AND (GPL-3.0-or-later WITH GCC-exception-3.1)"
     if meta["License-Expression"] != expression or files != expected:
         problems.append("incorrect licence expression or file declarations")
     if set(licenses) != {f"{info}/licenses/{n}" for n in expected}:
