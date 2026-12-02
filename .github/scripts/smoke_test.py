@@ -20,6 +20,7 @@ def main() -> int:
 
     import lauelab
     import lauelab.analysis  # noqa: F401
+    import lauelab.strain  # noqa: F401
     import lauelab.visualization  # noqa: F401
     from lauelab.indexing._liblaue import get_library
     from lauelab.reconstruct import find_executable

@@ -156,3 +156,53 @@ def write_xml(path, frame):
 <fitY>{values(frame.peaks["fit_y"])}</fitY></peaksXY></detector>
 <indexing>{"".join(patterns)}</indexing></step></AllSteps>''')
     return path
+
+
+def indexing_file(
+    tmp_path, *, frame_ids=("p-0", "p-1", "p-2"), depths=(0, 40, 125), outlier_px=0
+):
+    """Write an indexing-results file whose frames hold three patterns each.
+
+    Rank 0 has two reflections (insufficient support), rank 1 is the full
+    controlled pattern and rank 2 repeats it with a zero HKL (invalid input).
+    ``outlier_px`` moves the x centroid of the last peak of each frame.
+    """
+    from lauelab.indexing import IndexParams, PeakParams, ResultsWriter
+
+    path = tmp_path / "index.h5"
+    frames = []
+    for depth in depths:
+        geometry, crystal, frame, _, expected = frame_case(tmp_path, depth=depth)
+        good = frame.patterns[1]
+        invalid = replace(good, hkl=np.vstack([[0, 0, 0], good.hkl[1:]]))
+        frame.peaks["fit_x"][-1] += outlier_px
+        frames.append(replace(frame, patterns=frame.patterns + (invalid,)))
+    with ResultsWriter(
+        path,
+        crystal=crystal,
+        geometry=geometry,
+        peak_params=PeakParams(),
+        index_params=IndexParams(),
+        detector_index=2,
+        detector_id="STRAIN-SYNTHETIC",
+        cosmic_filter=False,
+    ) as writer:
+        for frame_id, frame in zip(frame_ids, frames):
+            writer.append(frame, frame_id=frame_id)
+    return path, geometry, crystal, expected
+
+
+def assert_same_result(a, b):
+    """Assert that two results are identical, field by field."""
+    for name, value in vars(a).items():
+        other = getattr(b, name)
+        if name == "measurements":
+            assert_same_result(value, other)
+        elif isinstance(value, np.ndarray):
+            assert value.dtype == other.dtype, name
+            np.testing.assert_array_equal(value, other, err_msg=name)
+            assert not other.flags.writeable, name
+        elif isinstance(value, float) and np.isnan(value):
+            assert np.isnan(other), name
+        else:
+            assert value == other, name

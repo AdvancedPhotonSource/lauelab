@@ -163,16 +163,64 @@ def transform_strain(tensor, rotation):
         ) from error
 
 
+def principal_strains(tensor):
+    """Return the principal strains of symmetric tensors in ascending order.
+
+    Parameters
+    ----------
+    tensor : numpy.ndarray
+        Symmetric dimensionless tensor(s), shape ``(..., 3, 3)``. A tensor
+        containing NaN is unavailable, as for an unsuccessful fit.
+
+    Returns
+    -------
+    numpy.ndarray
+        Independent float64 eigenvalues, shape ``(..., 3)``, ordered
+        ``[min, mid, max]``. They are signed and do not depend on the
+        coordinate frame of the components. Unavailable tensors give NaN.
+
+    Raises
+    ------
+    lauelab.indexing.InputError
+        Nonreal values, infinities, a wrong shape or an asymmetric tensor.
+    """
+    tensor = np.asarray(tensor)
+    if tensor.dtype.kind not in "iuf" or tensor.shape[-2:] != (3, 3):
+        raise InputError("tensor must be a real array with shape (..., 3, 3)")
+    tensor = tensor.astype(np.float64)
+    if np.isinf(tensor).any():
+        raise InputError("tensor cannot contain infinities")
+    available = ~np.isnan(tensor).any(axis=(-1, -2))
+    values = tensor[available]
+    if not np.allclose(values, values.swapaxes(-1, -2), rtol=0, atol=1e-12):
+        raise InputError("tensor must be symmetric")
+    result = np.full(tensor.shape[:-1], np.nan)
+    result[available] = np.linalg.eigvalsh(values)
+    return result
+
+
 def _strain(reciprocal, reference, coordinates):
+    return _strains(reciprocal, reference, (coordinates,))[coordinates]
+
+
+def _strains(reciprocal, reference, frames):
+    """Return the strain tensor in each named frame from one decomposition."""
     normalized = _normalize(reciprocal, reference)
     deformation = np.linalg.inv(normalized) @ reference
     _, stretches, right = np.linalg.svd(deformation)
     epsilon = (right.T * stretches) @ right - np.eye(3)
     epsilon -= np.trace(epsilon) * np.eye(3) / 3
-    if coordinates != "crystal":
-        rotation = _FRAMES[coordinates] @ _orientation(normalized)
-        epsilon = rotation @ epsilon @ rotation.T
-    return (epsilon + epsilon.T) / 2
+    orientation = None
+    tensors = {}
+    for coordinates in frames:
+        value = epsilon
+        if coordinates != "crystal":
+            if orientation is None:
+                orientation = _orientation(normalized)
+            rotation = _FRAMES[coordinates] @ orientation
+            value = rotation @ epsilon @ rotation.T
+        tensors[coordinates] = (value + value.T) / 2
+    return tensors
 
 
 def strain_from_reciprocal(reciprocal, *, reference, coordinates="crystal"):

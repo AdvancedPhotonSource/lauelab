@@ -397,156 +397,166 @@ def validate_results_file(
     science in it is right; a valid file can describe an incomplete run.
     """
     path = Path(path)
+    with h5py.File(path, "r") as source:
+        return _validate_results_handle(
+            source, path, frame_ids=frame_ids, n_frames=n_frames
+        )
+
+
+def _validate_results_handle(
+    source, path, *, frame_ids: Iterable[Hashable] | None = None, n_frames: int | None = None
+) -> ResultsFileSummary:
+    """Validate an already-open indexing-results HDF5 file."""
+    path = Path(path)
 
     def fail(message):
         raise InvalidResultsFile(f"{path}: {message}")
 
-    with h5py.File(path, "r") as source:
-        try:
-            version = check_format_version(
-                source, format_name=FORMAT, supported_versions=SUPPORTED_VERSIONS
-            )
-        except ValueError as error:
-            fail(str(error))
-        for group in ("run", "geometry", "frames", "peaks", "patterns", "assignments"):
-            if group not in source or not isinstance(source[group], h5py.Group):
-                fail(f"missing group {group!r}")
-
-        def dataset(name, spec=None):
-            if name not in source or not isinstance(source[name], h5py.Dataset):
-                fail(f"missing dataset {name!r}")
-            data = source[name]
-            if spec is not None:
-                if spec.dtype.kind == "O":
-                    if h5py.check_string_dtype(data.dtype) is None:
-                        fail(f"dataset {name!r} must hold strings, not {data.dtype}")
-                elif data.dtype != spec.dtype:
-                    fail(f"dataset {name!r} has dtype {data.dtype}, expected {spec.dtype}")
-                if data.shape[1:] != spec.shape:
-                    fail(f"dataset {name!r} has shape {data.shape}, expected trailing {spec.shape}")
-            return data
-
-        ids_data = dataset("/frames/frame_ids")
-        if ids_data.ndim != 1:
-            fail("dataset '/frames/frame_ids' must be one-dimensional")
-        if h5py.check_string_dtype(ids_data.dtype) is not None:
-            ids = tuple(ids_data.asstr()[...])
-        elif ids_data.dtype == DATASETS["/frames/frame_ids"].dtype:
-            ids = tuple(int(value) for value in ids_data[...])
-        else:
-            fail(f"dataset '/frames/frame_ids' has dtype {ids_data.dtype}, expected int32 or string")
-        count = len(ids)
-        if len(set(ids)) != count:
-            fail("frame identities repeat")
-
-        source_fields = ("/frames/source_point_ids", "/frames/source_depth_indices")
-        if (source_fields[0] in source) != (source_fields[1] in source):
-            fail("source_point_ids and source_depth_indices must both be present or both absent")
-
-        lengths = {}
-        for name, spec in DATASETS.items():
-            if not spec.resizable or name == "/frames/frame_ids":
-                continue
-            if spec.optional and name not in source:
-                continue
-            data = dataset(name, spec)
-            lengths[name] = len(data)
-        n_peaks = lengths["/peaks/fit_x"]
-        n_patterns = lengths["/patterns/rank"]
-        n_assignments = lengths["/assignments/peak_index"]
-        for name, length in lengths.items():
-            group = name.split("/")[1]
-            if name.endswith("_offsets"):
-                owners = count if group == "frames" else n_patterns
-                expected = owners + 1
-            else:
-                expected = {"frames": count, "peaks": n_peaks, "patterns": n_patterns,
-                            "assignments": n_assignments}[group]
-            if length != expected:
-                fail(f"dataset {name!r} has {length} rows, expected {expected}")
-
-        if source_fields[0] in source:
-            for first in range(0, count, 4096):
-                selection = slice(first, first + 4096)
-                point_ids = source[source_fields[0]].asstr()[selection]
-                depths = source[source_fields[1]][selection]
-                paths = source["/frames/input_images"].asstr()[selection]
-                for point_id, depth, path in zip(point_ids, depths, paths):
-                    if (point_id and (depth < 0 or not path)) or (not point_id and depth != -1):
-                        fail("scan source needs a non-empty path and point ID with a nonnegative "
-                             "depth index; an absent source uses an empty point ID and index -1")
-
-        def offsets(name, total):
-            values = source[name][...]
-            if len(values) == 0 or values[0] != 0 or values[-1] != total or np.any(np.diff(values) < 0):
-                fail(f"{name!r} does not partition {total} rows")
-            return values
-
-        peak_offsets = offsets("/frames/peak_offsets", n_peaks)
-        pattern_offsets = offsets("/frames/pattern_offsets", n_patterns)
-        assignment_offsets = offsets("/patterns/assignment_offsets", n_assignments)
-        if not np.array_equal(source["/frames/n_peaks"][...], np.diff(peak_offsets)):
-            fail("'/frames/n_peaks' disagrees with '/frames/peak_offsets'")
-        if not np.array_equal(source["/frames/n_patterns"][...], np.diff(pattern_offsets)):
-            fail("'/frames/n_patterns' disagrees with '/frames/pattern_offsets'")
-        if not np.array_equal(source["/patterns/n_indexed"][...], np.diff(assignment_offsets)):
-            fail("'/patterns/n_indexed' disagrees with '/patterns/assignment_offsets'")
-        expected_rank = np.arange(n_patterns) - np.repeat(pattern_offsets[:-1], np.diff(pattern_offsets))
-        if not np.array_equal(source["/patterns/rank"][...], expected_rank):
-            fail("'/patterns/rank' does not restart at zero within each frame")
-
-        # Assignment indices are frame-local, not global peak row numbers.
-        # Bound temporary ownership/index arrays independently of file size.
-        assignment_indices = source["/assignments/peak_index"]
-        for start in range(0, n_assignments, 65536):
-            stop = min(start + 65536, n_assignments)
-            indices = assignment_indices[start:stop]
-            pattern_rows = np.searchsorted(assignment_offsets, np.arange(start, stop), side="right") - 1
-            frame_rows = np.searchsorted(pattern_offsets, pattern_rows, side="right") - 1
-            limits = peak_offsets[frame_rows + 1] - peak_offsets[frame_rows]
-            invalid = (indices < 0) | (indices >= limits)
-            if np.any(invalid):
-                local = int(np.flatnonzero(invalid)[0])
-                fail(
-                    f"assignment {start + local} has peak index {indices[local]} outside "
-                    f"frame {ids[frame_rows[local]]!r}'s {limits[local]} peaks"
-                )
-
-        has_crystal = "crystal" in source
-        if has_crystal:
-            lattice = dataset("/crystal/lattice_parameters")
-            if lattice.shape != (6,):
-                fail(f"dataset '/crystal/lattice_parameters' has shape {lattice.shape}, expected (6,)")
-            atom_lengths = set()
-            for name, spec in DATASETS.items():
-                if name.startswith("/crystal/atom_"):
-                    atom_lengths.add(len(dataset(name, spec)))
-            if len(atom_lengths) != 1:
-                fail("crystal atom datasets disagree in length")
-        has_geometry_text = "/geometry/xml" in source
-
-        if n_frames is not None and count != n_frames:
-            fail(f"file has {count} frames, expected {n_frames}")
-        if frame_ids is not None:
-            expected_ids = tuple(frame_ids)
-            if len(expected_ids) != count:
-                fail(f"file has {count} frames, manifest has {len(expected_ids)}")
-            for position, (actual, expected) in enumerate(zip(ids, expected_ids)):
-                if actual != expected:
-                    fail(f"frame {position} has identity {actual!r}, manifest has {expected!r}")
-
-        attrs = source.attrs
-        return ResultsFileSummary(
-            path=path,
-            version=version,
-            n_frames=count,
-            n_peaks=n_peaks,
-            n_patterns=n_patterns,
-            n_assignments=n_assignments,
-            frame_ids=ids,
-            has_crystal=has_crystal,
-            has_geometry_text=has_geometry_text,
-            created=_attr_text(attrs, "created"),
-            lauelab_version=_attr_text(attrs, "lauelab_version"),
-            source=_attr_text(attrs, "source") if "source" in attrs else None,
+    try:
+        version = check_format_version(
+            source, format_name=FORMAT, supported_versions=SUPPORTED_VERSIONS
         )
+    except ValueError as error:
+        fail(str(error))
+    for group in ("run", "geometry", "frames", "peaks", "patterns", "assignments"):
+        if group not in source or not isinstance(source[group], h5py.Group):
+            fail(f"missing group {group!r}")
+
+    def dataset(name, spec=None):
+        if name not in source or not isinstance(source[name], h5py.Dataset):
+            fail(f"missing dataset {name!r}")
+        data = source[name]
+        if spec is not None:
+            if spec.dtype.kind == "O":
+                if h5py.check_string_dtype(data.dtype) is None:
+                    fail(f"dataset {name!r} must hold strings, not {data.dtype}")
+            elif data.dtype != spec.dtype:
+                fail(f"dataset {name!r} has dtype {data.dtype}, expected {spec.dtype}")
+            if data.shape[1:] != spec.shape:
+                fail(f"dataset {name!r} has shape {data.shape}, expected trailing {spec.shape}")
+        return data
+
+    ids_data = dataset("/frames/frame_ids")
+    if ids_data.ndim != 1:
+        fail("dataset '/frames/frame_ids' must be one-dimensional")
+    if h5py.check_string_dtype(ids_data.dtype) is not None:
+        ids = tuple(ids_data.asstr()[...])
+    elif ids_data.dtype == DATASETS["/frames/frame_ids"].dtype:
+        ids = tuple(int(value) for value in ids_data[...])
+    else:
+        fail(f"dataset '/frames/frame_ids' has dtype {ids_data.dtype}, expected int32 or string")
+    count = len(ids)
+    if len(set(ids)) != count:
+        fail("frame identities repeat")
+
+    source_fields = ("/frames/source_point_ids", "/frames/source_depth_indices")
+    if (source_fields[0] in source) != (source_fields[1] in source):
+        fail("source_point_ids and source_depth_indices must both be present or both absent")
+
+    lengths = {}
+    for name, spec in DATASETS.items():
+        if not spec.resizable or name == "/frames/frame_ids":
+            continue
+        if spec.optional and name not in source:
+            continue
+        data = dataset(name, spec)
+        lengths[name] = len(data)
+    n_peaks = lengths["/peaks/fit_x"]
+    n_patterns = lengths["/patterns/rank"]
+    n_assignments = lengths["/assignments/peak_index"]
+    for name, length in lengths.items():
+        group = name.split("/")[1]
+        if name.endswith("_offsets"):
+            owners = count if group == "frames" else n_patterns
+            expected = owners + 1
+        else:
+            expected = {"frames": count, "peaks": n_peaks, "patterns": n_patterns,
+                        "assignments": n_assignments}[group]
+        if length != expected:
+            fail(f"dataset {name!r} has {length} rows, expected {expected}")
+
+    if source_fields[0] in source:
+        for first in range(0, count, 4096):
+            selection = slice(first, first + 4096)
+            point_ids = source[source_fields[0]].asstr()[selection]
+            depths = source[source_fields[1]][selection]
+            paths = source["/frames/input_images"].asstr()[selection]
+            for point_id, depth, frame_path in zip(point_ids, depths, paths):
+                if (point_id and (depth < 0 or not frame_path)) or (not point_id and depth != -1):
+                    fail("scan source needs a non-empty path and point ID with a nonnegative "
+                         "depth index; an absent source uses an empty point ID and index -1")
+
+    def offsets(name, total):
+        values = source[name][...]
+        if len(values) == 0 or values[0] != 0 or values[-1] != total or np.any(np.diff(values) < 0):
+            fail(f"{name!r} does not partition {total} rows")
+        return values
+
+    peak_offsets = offsets("/frames/peak_offsets", n_peaks)
+    pattern_offsets = offsets("/frames/pattern_offsets", n_patterns)
+    assignment_offsets = offsets("/patterns/assignment_offsets", n_assignments)
+    if not np.array_equal(source["/frames/n_peaks"][...], np.diff(peak_offsets)):
+        fail("'/frames/n_peaks' disagrees with '/frames/peak_offsets'")
+    if not np.array_equal(source["/frames/n_patterns"][...], np.diff(pattern_offsets)):
+        fail("'/frames/n_patterns' disagrees with '/frames/pattern_offsets'")
+    if not np.array_equal(source["/patterns/n_indexed"][...], np.diff(assignment_offsets)):
+        fail("'/patterns/n_indexed' disagrees with '/patterns/assignment_offsets'")
+    expected_rank = np.arange(n_patterns) - np.repeat(pattern_offsets[:-1], np.diff(pattern_offsets))
+    if not np.array_equal(source["/patterns/rank"][...], expected_rank):
+        fail("'/patterns/rank' does not restart at zero within each frame")
+
+    # Assignment indices are frame-local, not global peak row numbers.
+    # Bound temporary ownership/index arrays independently of file size.
+    assignment_indices = source["/assignments/peak_index"]
+    for start in range(0, n_assignments, 65536):
+        stop = min(start + 65536, n_assignments)
+        indices = assignment_indices[start:stop]
+        pattern_rows = np.searchsorted(assignment_offsets, np.arange(start, stop), side="right") - 1
+        frame_rows = np.searchsorted(pattern_offsets, pattern_rows, side="right") - 1
+        limits = peak_offsets[frame_rows + 1] - peak_offsets[frame_rows]
+        invalid = (indices < 0) | (indices >= limits)
+        if np.any(invalid):
+            local = int(np.flatnonzero(invalid)[0])
+            fail(
+                f"assignment {start + local} has peak index {indices[local]} outside "
+                f"frame {ids[frame_rows[local]]!r}'s {limits[local]} peaks"
+            )
+
+    has_crystal = "crystal" in source
+    if has_crystal:
+        lattice = dataset("/crystal/lattice_parameters")
+        if lattice.shape != (6,):
+            fail(f"dataset '/crystal/lattice_parameters' has shape {lattice.shape}, expected (6,)")
+        atom_lengths = set()
+        for name, spec in DATASETS.items():
+            if name.startswith("/crystal/atom_"):
+                atom_lengths.add(len(dataset(name, spec)))
+        if len(atom_lengths) != 1:
+            fail("crystal atom datasets disagree in length")
+    has_geometry_text = "/geometry/xml" in source
+
+    if n_frames is not None and count != n_frames:
+        fail(f"file has {count} frames, expected {n_frames}")
+    if frame_ids is not None:
+        expected_ids = tuple(frame_ids)
+        if len(expected_ids) != count:
+            fail(f"file has {count} frames, manifest has {len(expected_ids)}")
+        for position, (actual, expected) in enumerate(zip(ids, expected_ids)):
+            if actual != expected:
+                fail(f"frame {position} has identity {actual!r}, manifest has {expected!r}")
+
+    attrs = source.attrs
+    return ResultsFileSummary(
+        path=path,
+        version=version,
+        n_frames=count,
+        n_peaks=n_peaks,
+        n_patterns=n_patterns,
+        n_assignments=n_assignments,
+        frame_ids=ids,
+        has_crystal=has_crystal,
+        has_geometry_text=has_geometry_text,
+        created=_attr_text(attrs, "created"),
+        lauelab_version=_attr_text(attrs, "lauelab_version"),
+        source=_attr_text(attrs, "source") if "source" in attrs else None,
+    )

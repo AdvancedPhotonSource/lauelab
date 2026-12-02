@@ -19,6 +19,7 @@ from ._inputs import (
     _pixel_predictions,
     prepare_reflections,
 )
+from ._layout import CUTOFF_POLICY
 from ._models import StrainResult
 from ._tensor import (
     _canonical,
@@ -46,24 +47,72 @@ def _controls(max_nfev, condition_limit):
     return max_nfev, float(condition_limit)
 
 
-def _failure(
-    data,
-    ref,
-    fit,
-    coordinates,
-    status,
-    message,
-    *,
+def _cutoff(max_residual_deg, min_reflections):
+    if max_residual_deg is not None:
+        if (
+            isinstance(max_residual_deg, (bool, np.bool_))
+            or not isinstance(max_residual_deg, Real)
+            or not np.isfinite(max_residual_deg)
+            or max_residual_deg < 0
+        ):
+            raise InputError("max_residual_deg must be None or finite and nonnegative")
+        max_residual_deg = float(max_residual_deg)
+    if min_reflections is not None:
+        min_reflections = _index(min_reflections, "min_reflections")
+        if min_reflections == 0:
+            raise InputError("min_reflections must be None or a positive integer")
+    return max_residual_deg, min_reflections
+
+
+def _settings(
     reference,
+    mask,
+    coordinates,
     max_nfev,
     condition_limit,
+    max_residual_deg,
+    min_reflections,
 ):
-    mask, text = _mask(fit)
+    """Return the effective configuration recorded in every fit's provenance."""
+    parameters, _ = _reference(reference)
+    return {
+        "measure": "deviatoric Biot stretch",
+        "scale": "reference volume",
+        "objective": "uniform unit-direction chord least squares",
+        "reference_parameters_nm_deg": parameters,
+        "reference_source": getattr(reference, "source", None),
+        "reference_name": getattr(reference, "name", None),
+        "reference_space_group": getattr(reference, "space_group", None),
+        "reference_setting": getattr(reference, "setting", None),
+        "fit_mask": mask,
+        "frozen_values": "reference, before volume normalization",
+        "coordinates": coordinates,
+        "optimizer": "scipy.optimize.least_squares/trf",
+        "max_nfev": max_nfev,
+        "condition_limit": condition_limit,
+        "max_residual_deg": max_residual_deg,
+        "min_reflections": min_reflections,
+        "cutoff_policy": CUTOFF_POLICY,
+        "empirical_igor_parity": "pending",
+    }
+
+
+def _failure(data, ref, settings, status, message):
+    """Return an unsuccessful result for which no optimizer run is reported."""
+    mask, text = _mask(settings["fit_mask"])
     n = len(data.hkl)
+    cutoff = settings["max_residual_deg"] is not None
+    provenance = {
+        **settings,
+        "initial_reciprocal": data.initial_reciprocal,
+        "optimizer_run": False if status == "insufficient_support" else None,
+    }
+    if cutoff:
+        provenance["cutoff_outcome"] = "initial_fit_failed"
     return StrainResult(
         status,
         message,
-        coordinates,
+        settings["coordinates"],
         text,
         np.full((3, 3), np.nan),
         np.full((3, 3), np.nan),
@@ -79,25 +128,8 @@ def _failure(
         0,
         np.inf,
         0,
-        _json(
-            {
-                "measure": "deviatoric Biot stretch",
-                "scale": "reference volume",
-                "objective": "uniform unit-direction chord least squares",
-                "reference_parameters_nm_deg": _cell_parameters(ref),
-                "reference_source": getattr(reference, "source", None),
-                "reference_name": getattr(reference, "name", None),
-                "initial_reciprocal": data.initial_reciprocal,
-                "fit_mask": text,
-                "frozen_values": "reference, before volume normalization",
-                "coordinates": coordinates,
-                "optimizer": "scipy.optimize.least_squares/trf",
-                "max_nfev": max_nfev,
-                "condition_limit": condition_limit,
-                "optimizer_run": False if status == "insufficient_support" else None,
-                "empirical_igor_parity": "pending",
-            }
-        ),
+        _json(provenance),
+        initial_angular_residual_deg=np.full(n, np.nan) if cutoff else None,
     )
 
 
@@ -111,6 +143,8 @@ def refine_deviatoric(
     coordinates="beamline",
     max_nfev=1000,
     condition_limit=1e8,
+    max_residual_deg=None,
+    min_reflections=None,
 ):
     """Refine assigned directions with Igor's uniform chord objective.
 
@@ -138,23 +172,47 @@ def refine_deviatoric(
     condition_limit : float
         Joint dimensionless Jacobian condition bound, default 1e8; must be
         finite and greater than one. This is not an experimental error bar.
+    max_residual_deg : float or None
+        Angular-residual cutoff in degrees, finite and nonnegative. None
+        (default) fits every reflection once. Otherwise reflections whose
+        error in the fit to all reflections exceeds the cutoff are removed
+        and the remaining ones are fitted once more.
+    min_reflections : int or None
+        Positive minimum number of kept reflections for the cutoff, default
+        None. A cutoff that keeps fewer, or that keeps ``n`` with
+        ``2 * n <= n_parameters``, is skipped and the fit to all reflections
+        is reported with ``trim_skipped=True``.
 
     Returns
     -------
     StrainResult
         Owned fit evidence, including unsuccessful support/convergence
-        outcomes with NaN tensors. No automatic reflection rejection,
+        outcomes with NaN tensors. Predictions and residuals cover every
+        input reflection; ``kept`` marks those in the reported fit. No
         weighting or reassignment is performed.
 
     Notes
     -----
-    Invalid inputs raise InputError or TypeError. Empirical Igor export
-    comparisons remain a separate validation gate.
+    The cutoff is applied once, to the residuals of a converged fit to all
+    reflections; the second fit starts from the same initial lattice. When
+    that fit fails, its status is reported with the cutoff evidence. Invalid
+    inputs raise InputError or TypeError. Empirical Igor export comparisons
+    remain a separate validation gate.
     """
     ref_parameters, ref = _reference(reference)
     bits, mask = _mask(fit)
     _coordinates(coordinates)
     max_nfev, condition_limit = _controls(max_nfev, condition_limit)
+    max_residual_deg, min_reflections = _cutoff(max_residual_deg, min_reflections)
+    settings = _settings(
+        reference,
+        mask,
+        coordinates,
+        max_nfev,
+        condition_limit,
+        max_residual_deg,
+        min_reflections,
+    )
     if isinstance(qhat, StrainReflections):
         if hkl is not None or initial_reciprocal is not None:
             raise InputError(
@@ -176,13 +234,9 @@ def refine_deviatoric(
         return _failure(
             data,
             ref,
-            mask,
-            coordinates,
+            settings,
             "insufficient_support",
             f"need 2*n_reflections > {n_parameters} free parameters; received {n}",
-            reference=reference,
-            max_nfev=max_nfev,
-            condition_limit=condition_limit,
         )
     initial = _cell_parameters(data.initial_reciprocal)
     anchor = np.flatnonzero(~bits[:3])[0]
@@ -213,99 +267,175 @@ def refine_deviatoric(
         rotation = Rotation.from_rotvec(x[:3]).as_matrix() @ rotation0
         return _canonical(values) @ rotation.T, rotation, values
 
-    def residual(x):
-        try:
-            reciprocal, _, _ = lattice(x)
-        except InputError:
-            # A nonphysical trial cell is outside the model. A large residual
-            # makes the trust region reject it; valid cells retain exactly the
-            # unweighted direction-chord objective.
-            return np.full(3 * n, 1e3)
+    def attempt(rows):
+        hkl, qhat = data.hkl[rows], data.qhat[rows]
+
+        def residual(x):
+            try:
+                reciprocal, _, _ = lattice(x)
+            except InputError:
+                # A nonphysical trial cell is outside the model. A large residual
+                # makes the trust region reject it; valid cells retain exactly the
+                # unweighted direction-chord objective.
+                return np.full(qhat.size, 1e3)
+            predicted = hkl @ reciprocal
+            predicted /= np.linalg.norm(predicted, axis=1)[:, None]
+            return (predicted - qhat).ravel()
+
+        optimized = least_squares(
+            residual,
+            x0,
+            bounds=(lower, upper),
+            jac="3-point",
+            method="trf",
+            x_scale="jac",
+            ftol=1e-12,
+            xtol=1e-12,
+            gtol=1e-12,
+            max_nfev=max_nfev,
+        )
+        candidate, rotation, working = lattice(optimized.x)
+        reciprocal = _normalize(candidate, ref)
+        # Predictions cover every input row, including reflections a cutoff removed.
         predicted = data.hkl @ reciprocal
         predicted /= np.linalg.norm(predicted, axis=1)[:, None]
-        return (predicted - data.qhat).ravel()
-
-    optimized = least_squares(
-        residual,
-        x0,
-        bounds=(lower, upper),
-        jac="3-point",
-        method="trf",
-        x_scale="jac",
-        ftol=1e-12,
-        xtol=1e-12,
-        gtol=1e-12,
-        max_nfev=max_nfev,
-    )
-    candidate, rotation, working = lattice(optimized.x)
-    reciprocal = _normalize(candidate, ref)
-    predicted = data.hkl @ reciprocal
-    predicted /= np.linalg.norm(predicted, axis=1)[:, None]
-    angles = np.degrees(
-        np.arctan2(
-            np.linalg.norm(np.cross(predicted, data.qhat), axis=1),
-            np.sum(predicted * data.qhat, axis=1),
+        angles = np.degrees(
+            np.arctan2(
+                np.linalg.norm(np.cross(predicted, data.qhat), axis=1),
+                np.sum(predicted * data.qhat, axis=1),
+            )
         )
-    )
-    singular = np.linalg.svd(optimized.jac, compute_uv=False)
-    rank = int(
-        np.sum(singular > singular[0] * max(optimized.jac.shape) * np.finfo(float).eps)
-    )
-    condition = float(singular[0] / singular[-1]) if singular[-1] > 0 else np.inf
-    status = "converged"
-    if not optimized.success:
-        status = "nonconverged"
-    elif rank < n_parameters:
-        status = "insufficient_support"
-    elif condition > condition_limit:
-        status = "ill_conditioned"
+        singular = np.linalg.svd(optimized.jac, compute_uv=False)
+        rank = int(
+            np.sum(
+                singular > singular[0] * max(optimized.jac.shape) * np.finfo(float).eps
+            )
+        )
+        condition = float(singular[0] / singular[-1]) if singular[-1] > 0 else np.inf
+        status = "converged"
+        if not optimized.success:
+            status = "nonconverged"
+        elif rank < n_parameters:
+            status = "insufficient_support"
+        elif condition > condition_limit:
+            status = "ill_conditioned"
+        return {
+            "status": status,
+            "optimized": optimized,
+            "reciprocal": reciprocal,
+            "rotation": rotation,
+            "working": working,
+            "predicted": predicted,
+            "angles": angles,
+            "rank": rank,
+            "condition": condition,
+        }
+
+    def diagnostics(fit):
+        optimized = fit["optimized"]
+        return {
+            "optimizer_success": bool(optimized.success),
+            "optimizer_status": int(optimized.status),
+            "optimality": float(optimized.optimality),
+        }
+
+    first = final = attempt(slice(None))
+    kept = np.ones(n, dtype=bool)
+    trim_skipped = False
+    initial_angles = None
+    extra = {}
+    if max_residual_deg is not None:
+        initial_angles = first["angles"]
+        if first["status"] != "converged":
+            extra["cutoff_outcome"] = "initial_fit_failed"
+        else:
+            candidates = initial_angles <= max_residual_deg
+            n_candidates = int(candidates.sum())
+            if candidates.all():
+                extra["cutoff_outcome"] = "none_rejected"
+            elif (
+                n_candidates < (min_reflections or 0)
+                or 2 * n_candidates <= n_parameters
+            ):
+                trim_skipped = True
+                extra["cutoff_outcome"] = "guardrail"
+            else:
+                final = attempt(candidates)
+                kept = candidates
+                optimized = first["optimized"]
+                extra["cutoff_outcome"] = "refit"
+                extra["initial_fit"] = {
+                    "status": first["status"],
+                    "message": str(optimized.message),
+                    "nfev": int(optimized.nfev),
+                    "rank": first["rank"],
+                    "condition_number": first["condition"],
+                    "rms_error_deg": float(np.sqrt(np.mean(initial_angles**2))),
+                    **diagnostics(first),
+                }
+    status = final["status"]
+    reciprocal = final["reciprocal"]
     epsilon = (
         _strain(reciprocal, ref, coordinates)
         if status == "converged"
         else np.full((3, 3), np.nan)
     )
     provenance = {
-        "measure": "deviatoric Biot stretch",
-        "scale": "reference volume",
-        "objective": "uniform unit-direction chord least squares",
-        "reference_parameters_nm_deg": ref_parameters,
-        "reference_source": reference.source if hasattr(reference, "source") else None,
-        "reference_name": reference.name if hasattr(reference, "name") else None,
+        **settings,
         "initial_reciprocal": data.initial_reciprocal,
         "effective_initial_parameters_nm_deg": start,
         "effective_initial_rotation": rotation0,
-        "fit_mask": mask,
-        "frozen_values": "reference, before volume normalization",
-        "coordinates": coordinates,
-        "optimizer": "scipy.optimize.least_squares/trf",
-        "max_nfev": max_nfev,
-        "condition_limit": condition_limit,
-        "optimizer_success": bool(optimized.success),
-        "optimizer_status": int(optimized.status),
-        "optimality": float(optimized.optimality),
-        "empirical_igor_parity": "pending",
+        **diagnostics(final),
+        **extra,
     }
     return StrainResult(
         status,
-        str(optimized.message),
+        str(final["optimized"].message),
         coordinates,
         mask,
         epsilon,
         reciprocal,
         ref,
-        rotation,
+        final["rotation"],
         _cell_parameters(reciprocal),
-        working,
+        final["working"],
         data,
-        predicted,
+        final["predicted"],
         _pixel_predictions(data, reciprocal),
-        angles,
+        final["angles"],
         n_parameters,
-        rank,
-        condition,
-        int(optimized.nfev),
+        final["rank"],
+        final["condition"],
+        int(final["optimized"].nfev),
         _json(provenance),
+        kept=kept,
+        trim_skipped=trim_skipped,
+        initial_angular_residual_deg=initial_angles,
     )
+
+
+def _select(context, frame_ids, patterns):
+    """Return selected (frame_id, rank) keys in source order."""
+    if isinstance(patterns, str):
+        if patterns not in ("all", "best"):
+            raise InputError("patterns must be 'all', 'best' or explicit ranks")
+    else:
+        patterns = tuple(_index(p, "pattern") for p in patterns)
+        if len(set(patterns)) != len(patterns):
+            raise InputError("pattern selections must be unique")
+    if frame_ids is not None:
+        frame_ids = set(frame_ids)
+        if not frame_ids <= set(context.frame_ids):
+            raise InputError("frame selection includes an unknown frame_id")
+    keys = [key for key in context.keys if frame_ids is None or key[0] in frame_ids]
+    if patterns == "best":
+        best = {}
+        for fid, p in keys:
+            best[fid] = min(best.get(fid, p), p)
+        keys = [key for key in keys if best[key[0]] == key[1]]
+    elif patterns != "all":
+        keys = [key for key in keys if key[1] in patterns]
+    return keys
 
 
 class StrainRefiner:
@@ -328,13 +458,31 @@ class StrainRefiner:
         Maximum optimizer function evaluations, default 1000.
     condition_limit : float
         Numerical joint Jacobian condition bound, default 1e8.
+    max_residual_deg : float or None
+        One-pass angular-residual cutoff in degrees; None (default) keeps
+        every reflection.
+    min_reflections : int or None
+        Minimum number of reflections a cutoff may keep, default None.
 
     Notes
     -----
-    Model, frames and numerical controls follow refine_deviatoric. Configuration
-    is read-only; use replace to change it. No previous fit or active pattern
-    is retained. Invalid configuration raises InputError, TypeError or ValueError.
+    Model, frames, cutoff and numerical controls follow refine_deviatoric.
+    Configuration is read-only; use replace to change it. No previous fit or
+    active pattern is retained. Invalid configuration raises InputError,
+    TypeError or ValueError.
     """
+
+    _CONFIGURATION = (
+        "reference",
+        "geometry",
+        "detector_index",
+        "fit",
+        "coordinates",
+        "max_nfev",
+        "condition_limit",
+        "max_residual_deg",
+        "min_reflections",
+    )
 
     def __init__(
         self,
@@ -346,11 +494,14 @@ class StrainRefiner:
         coordinates="beamline",
         max_nfev=1000,
         condition_limit=1e8,
+        max_residual_deg=None,
+        min_reflections=None,
     ):
         _, self._reference_reciprocal = _reference(reference)
         _, fit = _mask(fit)
         _coordinates(coordinates)
         max_nfev, condition_limit = _controls(max_nfev, condition_limit)
+        max_residual_deg, min_reflections = _cutoff(max_residual_deg, min_reflections)
         self.reference = reference
         self.geometry = (
             geometry
@@ -364,6 +515,7 @@ class StrainRefiner:
             self.geometry.detector(self.detector_index)
         self.fit, self.coordinates = fit, coordinates
         self.max_nfev, self.condition_limit = max_nfev, condition_limit
+        self.max_residual_deg, self.min_reflections = max_residual_deg, min_reflections
         self._configured = True
 
     def __setattr__(self, name, value):
@@ -372,22 +524,16 @@ class StrainRefiner:
         object.__setattr__(self, name, value)
 
     def __repr__(self):
-        return f"StrainRefiner(fit={self.fit!r}, coordinates={self.coordinates!r})"
+        cutoff = (
+            ""
+            if self.max_residual_deg is None
+            else f", max_residual_deg={self.max_residual_deg!r}"
+        )
+        return f"StrainRefiner(fit={self.fit!r}, coordinates={self.coordinates!r}{cutoff})"
 
     def replace(self, **changes):
         """Return an independently validated refiner with changed configuration."""
-        values = {
-            name: getattr(self, name)
-            for name in (
-                "reference",
-                "geometry",
-                "detector_index",
-                "fit",
-                "coordinates",
-                "max_nfev",
-                "condition_limit",
-            )
-        }
+        values = {name: getattr(self, name) for name in self._CONFIGURATION}
         values.update(changes)
         return type(self)(**values)
 
@@ -442,6 +588,17 @@ class StrainRefiner:
             **selection,
         )
 
+    def _settings(self):
+        return _settings(
+            self.reference,
+            self.fit,
+            self.coordinates,
+            self.max_nfev,
+            self.condition_limit,
+            self.max_residual_deg,
+            self.min_reflections,
+        )
+
     def _refine(self, data):
         return refine_deviatoric(
             data,
@@ -450,6 +607,41 @@ class StrainRefiner:
             coordinates=self.coordinates,
             max_nfev=self.max_nfev,
             condition_limit=self.condition_limit,
+            max_residual_deg=self.max_residual_deg,
+            min_reflections=self.min_reflections,
+        )
+
+    def _refine_item(self, context, frame_id, pattern):
+        """Fit one selected pattern, recording expected input errors.
+
+        Preparation translates the malformed-input errors it recognizes to
+        InputError; any other exception is a defect and propagates.
+        """
+        try:
+            data = self._prepare(context, frame_id=frame_id, pattern=pattern)
+        except InputError as error:
+            provenance = {"source": context.info}
+            identity = context.identity(frame_id, pattern)
+            if identity:
+                provenance["selection"] = identity
+            data = StrainReflections(
+                np.empty((0, 3)),
+                np.empty((0, 3)),
+                None,
+                frame_id=frame_id,
+                pattern_index=pattern,
+                provenance_json=_json(provenance),
+            )
+            message = str(error)
+        else:
+            try:
+                return self._refine(data)
+            except InputError as error:
+                message = str(error)
+            # Unexpected solver ValueError/TypeError/RuntimeError propagate;
+            # only our explicit scientific input exception is recoverable.
+        return _failure(
+            data, self._reference_reciprocal, self._settings(), "invalid_input", message
         )
 
     def refine_many(self, source, *, frame_ids=None, patterns="all"):
@@ -476,68 +668,84 @@ class StrainRefiner:
         Expected per-pattern input
         errors are recorded as invalid_input results; unexpected/internal or
         shared-source failures propagate. No support prefilter is applied.
+        Patterns are fitted serially in this process; refine_scan fits an
+        indexing-results file in worker processes.
         """
         context = _Source(source, self.geometry)
-        if isinstance(patterns, str):
-            if patterns not in ("all", "best"):
-                raise InputError("patterns must be 'all', 'best' or explicit ranks")
-        else:
-            patterns = tuple(_index(p, "pattern") for p in patterns)
-            if len(set(patterns)) != len(patterns):
-                raise InputError("pattern selections must be unique")
-        if frame_ids is not None:
-            frame_ids = tuple(frame_ids)
-            available = set(context.frame_ids)
-            if not set(frame_ids) <= available:
-                raise InputError("frame selection includes an unknown frame_id")
-        keys = [key for key in context.keys if frame_ids is None or key[0] in frame_ids]
-        if patterns == "best":
-            best = {}
-            for fid, p in keys:
-                best[fid] = min(best.get(fid, p), p)
-            keys = [key for key in keys if best[key[0]] == key[1]]
-        elif patterns != "all":
-            keys = [key for key in keys if key[1] in patterns]
-        results = []
-        for fid, pattern in keys:
-            try:
-                data = self._prepare(context, frame_id=fid, pattern=pattern)
-            except (InputError, ValueError, TypeError) as error:
-                data = StrainReflections(
-                    np.empty((0, 3)),
-                    np.empty((0, 3)),
-                    None,
-                    frame_id=fid,
-                    pattern_index=pattern,
-                    provenance_json=_json({"source": context.info}),
-                )
-                result = _failure(
-                    data,
-                    self._reference_reciprocal,
-                    self.fit,
-                    self.coordinates,
-                    "invalid_input",
-                    str(error),
-                    reference=self.reference,
-                    max_nfev=self.max_nfev,
-                    condition_limit=self.condition_limit,
-                )
-            else:
-                try:
-                    result = self._refine(data)
-                except InputError as error:
-                    result = _failure(
-                        data,
-                        self._reference_reciprocal,
-                        self.fit,
-                        self.coordinates,
-                        "invalid_input",
-                        str(error),
-                        reference=self.reference,
-                        max_nfev=self.max_nfev,
-                        condition_limit=self.condition_limit,
-                    )
-                # Unexpected solver ValueError/TypeError/RuntimeError propagate;
-                # only our explicit scientific input exception is recoverable.
-            results.append(result)
-        return results
+        keys = _select(context, frame_ids, patterns)
+        return [self._refine_item(context, fid, pattern) for fid, pattern in keys]
+
+    def refine_scan(
+        self,
+        source,
+        *,
+        output=None,
+        frame_ids=None,
+        patterns="best",
+        workers=1,
+        chunk_size=None,
+        on_progress=None,
+        should_stop=None,
+        overwrite=False,
+    ):
+        """Fit selected patterns of an indexing-results file, optionally in parallel.
+
+        Parameters
+        ----------
+        source : str or pathlib.Path
+            Indexing-results HDF5 file (``lauelab-indexing-results``).
+        output : str or pathlib.Path or None
+            Strain-results file to write in format version 2 once every
+            selected pattern is fitted. None (default) writes nothing.
+        frame_ids : tuple or None
+            Frame IDs to include; None (default) includes all frames.
+        patterns : str or tuple of int
+            ``"best"`` (default, lowest rank per frame), ``"all"`` or explicit
+            ranks, as in refine_many.
+        workers : int
+            Number of worker processes, default 1. With 1, patterns are
+            fitted in this process.
+        chunk_size : int or None
+            Patterns per task. None chooses up to 256 so that each worker
+            receives about eight tasks.
+        on_progress : collections.abc.Callable or None
+            Called as ``on_progress(completed, total)`` in this process after
+            each finished task, with pattern counts.
+        should_stop : collections.abc.Callable or None
+            Polled before each task is dispatched and while tasks run, not
+            after the last one finishes. Once it returns True, unstarted tasks
+            are withdrawn, running tasks finish, and nothing is written.
+        overwrite : bool
+            Replace an existing ``output`` only when True, default False.
+
+        Returns
+        -------
+        StrainScanResult
+            Results in selection order, the written path and whether the run
+            stopped early.
+
+        Notes
+        -----
+        Results are identical for every ``workers`` and ``chunk_size``. Each
+        worker loads the source and this configuration once and uses the
+        geometry loaded in this process. The source is hashed once, here;
+        a worker that finds it replaced or changed raises InputError.
+        Expected per-pattern input errors are recorded as invalid_input
+        results; other errors propagate. An existing ``output`` raises
+        FileExistsError and the source file as ``output`` raises InputError
+        before any fit.
+        """
+        from ._scan import refine_scan
+
+        return refine_scan(
+            self,
+            source,
+            output=output,
+            frame_ids=frame_ids,
+            patterns=patterns,
+            workers=workers,
+            chunk_size=chunk_size,
+            on_progress=on_progress,
+            should_stop=should_stop,
+            overwrite=overwrite,
+        )

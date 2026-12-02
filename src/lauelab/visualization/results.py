@@ -377,75 +377,86 @@ def load_results(path, *, geometry=None, frame_ids=None) -> VisualizationDataset
     """Eagerly load a lauelab indexing-results HDF5 file."""
     path = Path(path)
     with h5py.File(path, "r") as source:
-        check_format_version(
-            source, format_name=FORMAT, supported_versions=SUPPORTED_VERSIONS
+        return _load_results_handle(
+            source, path, geometry=geometry, frame_ids=frame_ids
         )
-        stored_ids = source["frames/frame_ids"]
-        if h5py.check_string_dtype(stored_ids.dtype) is not None:
-            ids = tuple(stored_ids.asstr()[...])
-        else:
-            ids = tuple(stored_ids[...].tolist())
-        if frame_ids is not None:
-            ids = tuple(frame_ids)
-            if len(ids) != len(stored_ids):
-                raise ValueError(f"frame_ids must contain {len(stored_ids)} values")
 
-        crystal = _load_crystal(source)
-        reciprocals = source["patterns/reciprocal"][...]
-        reference = None
-        if crystal is not None:
-            cell = crystal.cell
-            reference = lattice_params_to_reciprocal(
-                cell.a, cell.b, cell.c, cell.alpha, cell.beta, cell.gamma,
-                space_group=crystal.space_group,
-            )
-        rotations = orientations_from_reciprocals(reciprocals, reference)
 
-        peak_offsets = source["frames/peak_offsets"][...]
-        pattern_offsets = source["frames/pattern_offsets"][...]
-        assignment_offsets = source["patterns/assignment_offsets"][...]
-        if len(peak_offsets) != len(ids) + 1 or len(pattern_offsets) != len(ids) + 1:
-            raise ValueError("frame offsets do not align with frame_ids")
-        peaks = np.empty(len(source["peaks/fit_x"]), dtype=PEAK_DTYPE)
-        for name in peaks.dtype.names:
-            peaks[name] = source[f"peaks/{name}"][...]
+def _load_results_handle(
+    source, path, *, geometry=None, frame_ids=None, resolve_geometry=True
+) -> VisualizationDataset:
+    """Eagerly load an already-open indexing-results HDF5 file."""
+    path = Path(path)
+    check_format_version(
+        source, format_name=FORMAT, supported_versions=SUPPORTED_VERSIONS
+    )
+    stored_ids = source["frames/frame_ids"]
+    if h5py.check_string_dtype(stored_ids.dtype) is not None:
+        ids = tuple(stored_ids.asstr()[...])
+    else:
+        ids = tuple(stored_ids[...].tolist())
+    if frame_ids is not None:
+        ids = tuple(frame_ids)
+        if len(ids) != len(stored_ids):
+            raise ValueError(f"frame_ids must contain {len(stored_ids)} values")
 
-        scan_numbers = source["frames/scan_numbers"][...].astype(float)
-        scan_numbers[scan_numbers == -1] = np.nan
-        return VisualizationDataset(
-            frame_ids=ids,
-            sample_positions=source["frames/sample_positions"][...],
-            depths=source["frames/depths"][...],
-            frame_n_peaks=source["frames/n_peaks"][...],
-            scan_numbers=scan_numbers,
-            energies_kev=source["frames/energies_kev"][...],
-            detector_ids=_strings(source["frames/detector_ids"]),
-            image_shapes=source["frames/image_shapes"][...],
-            starts=source["frames/roi_starts"][...],
-            groups=source["frames/roi_groups"][...],
-            input_images=_strings(source["frames/input_images"]),
-            sources=_sources(source),
-            images=(None,) * len(ids),
-            peak_frame_indices=_owners(peak_offsets, len(peaks), "peak"),
-            peak_indices=np.arange(len(peaks)) - np.repeat(peak_offsets[:-1], np.diff(peak_offsets)),
-            peaks=peaks,
-            pattern_frame_indices=_owners(pattern_offsets, len(reciprocals), "pattern"),
-            pattern_indices=source["patterns/rank"][...],
-            pattern_rotations=rotations,
-            pattern_reciprocals=reciprocals,
-            pattern_goodness=source["patterns/goodness"][...],
-            pattern_rms_error_deg=source["patterns/rms_error_deg"][...],
-            pattern_n_indexed=source["patterns/n_indexed"][...],
-            assignment_pattern_rows=_owners(
-                assignment_offsets,
-                len(source["assignments/peak_index"]),
-                "assignment",
-            ),
-            assignment_peak_indices=source["assignments/peak_index"][...],
-            assignment_hkl=source["assignments/hkl"][...],
-            assignment_error_deg=source["assignments/error_deg"][...],
-            assignment_energy_kev=source["assignments/energy_kev"][...],
-            assignment_predicted_intensity=source["assignments/pred_intens"][...],
-            crystal=crystal,
-            geometry=_load_geometry(source, path, geometry),
+    crystal = _load_crystal(source)
+    reciprocals = source["patterns/reciprocal"][...]
+    reference = None
+    if crystal is not None:
+        cell = crystal.cell
+        reference = lattice_params_to_reciprocal(
+            cell.a, cell.b, cell.c, cell.alpha, cell.beta, cell.gamma,
+            space_group=crystal.space_group,
         )
+    rotations = orientations_from_reciprocals(reciprocals, reference)
+
+    peak_offsets = source["frames/peak_offsets"][...]
+    pattern_offsets = source["frames/pattern_offsets"][...]
+    assignment_offsets = source["patterns/assignment_offsets"][...]
+    if len(peak_offsets) != len(ids) + 1 or len(pattern_offsets) != len(ids) + 1:
+        raise ValueError("frame offsets do not align with frame_ids")
+    peaks = np.empty(len(source["peaks/fit_x"]), dtype=PEAK_DTYPE)
+    for name in peaks.dtype.names:
+        peaks[name] = source[f"peaks/{name}"][...]
+
+    scan_numbers = source["frames/scan_numbers"][...].astype(float)
+    scan_numbers[scan_numbers == -1] = np.nan
+    resolved = _load_geometry(source, path, geometry) if resolve_geometry else geometry
+    return VisualizationDataset(
+        frame_ids=ids,
+        sample_positions=source["frames/sample_positions"][...],
+        depths=source["frames/depths"][...],
+        frame_n_peaks=source["frames/n_peaks"][...],
+        scan_numbers=scan_numbers,
+        energies_kev=source["frames/energies_kev"][...],
+        detector_ids=_strings(source["frames/detector_ids"]),
+        image_shapes=source["frames/image_shapes"][...],
+        starts=source["frames/roi_starts"][...],
+        groups=source["frames/roi_groups"][...],
+        input_images=_strings(source["frames/input_images"]),
+        sources=_sources(source),
+        images=(None,) * len(ids),
+        peak_frame_indices=_owners(peak_offsets, len(peaks), "peak"),
+        peak_indices=np.arange(len(peaks)) - np.repeat(peak_offsets[:-1], np.diff(peak_offsets)),
+        peaks=peaks,
+        pattern_frame_indices=_owners(pattern_offsets, len(reciprocals), "pattern"),
+        pattern_indices=source["patterns/rank"][...],
+        pattern_rotations=rotations,
+        pattern_reciprocals=reciprocals,
+        pattern_goodness=source["patterns/goodness"][...],
+        pattern_rms_error_deg=source["patterns/rms_error_deg"][...],
+        pattern_n_indexed=source["patterns/n_indexed"][...],
+        assignment_pattern_rows=_owners(
+            assignment_offsets,
+            len(source["assignments/peak_index"]),
+            "assignment",
+        ),
+        assignment_peak_indices=source["assignments/peak_index"][...],
+        assignment_hkl=source["assignments/hkl"][...],
+        assignment_error_deg=source["assignments/error_deg"][...],
+        assignment_energy_kev=source["assignments/energy_kev"][...],
+        assignment_predicted_intensity=source["assignments/pred_intens"][...],
+        crystal=crystal,
+        geometry=resolved,
+    )

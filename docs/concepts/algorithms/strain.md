@@ -24,6 +24,19 @@ SciPy bounded trust-region least squares uses central numerical derivatives and 
 
 The usual mask has five shape and three rotational parameters. Each direction supplies two independent observations, so the nominal gate is $2N>n_{\rm parameters}$. Rank and condition of the joint Jacobian also matter. Reflections confined to a plane can remain underconstrained despite satisfying the count gate. Coincident harmonic directions and repeated measured peak identities cannot create independent support.
 
+(strain-residual-cutoff)=
+## Optional residual cutoff
+
+With a cutoff $\theta_{\max}$ (`max_residual_deg`), the refinement has at most two fits. The first fit uses all $N$ reflections and gives angular errors $\theta_i$. If it did not converge, it is reported unchanged. Otherwise the candidate set is $K=\{i:\theta_i\le\theta_{\max}\}$:
+
+1. If $K$ contains every reflection, the first fit is reported.
+2. If $|K|$ is smaller than `min_reflections`, or $2|K|\le n_{\rm parameters}$, the first fit is reported and marked `trim_skipped`.
+3. Otherwise the reflections in $K$ are fitted once, from the same projected initial lattice, and this second fit is reported, whether or not it converges.
+
+The second fit is not trimmed again, so the result does not depend on an iteration order or a stopping rule. The kept mask, the first-fit errors $\theta_i$ and the first fit's optimizer diagnostics are recorded. Predicted directions and angular errors of the reported fit are calculated for all $N$ reflections. `rms_error_deg` is the RMS over all $N$, and `rms_kept_error_deg` is the RMS over the kept reflections.
+
+The cutoff tests agreement with one lattice. It does not distinguish a wrong assignment or an overlapped peak from a reflection of a differently strained part of the illuminated volume.
+
 ## Normalize before calculating strain
 
 Position-only data leave a common lattice scale unobservable. Normalize the refined cell to the reference volume, then calculate
@@ -51,6 +64,8 @@ With $r=1/\sqrt2$, the fixed beamline-to-preset transforms, written as rows, are
 XHF    = [[1, 0, 0], [0,  r,  r], [0, -r,  r]]
 sample = [[1, 0, 0], [0, -r, -r], [0,  r, -r]]
 ```
+
+The principal strains are the eigenvalues $\epsilon_1\le\epsilon_2\le\epsilon_3$ of the symmetric deviatoric tensor. A rotation of the frame does not change them, and their sum is zero. The maximum shear strain is $(\epsilon_3-\epsilon_1)/2$ in tensor shear; the engineering shear strain is twice this value.
 
 Tensor shear is never doubled. Igor's scalar `vonMisesStrain` is $\sqrt{3\epsilon_{\rm dev}:\epsilon_{\rm dev}/2}$, which is 1.5 times the common equivalent-strain normalization $\sqrt{2\epsilon_{\rm dev}:\epsilon_{\rm dev}/3}$. `sum_abs_epsilon_crystal` is a crystal-frame component sum and is not rotation invariant.
 

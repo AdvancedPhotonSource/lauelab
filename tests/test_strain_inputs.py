@@ -205,3 +205,25 @@ def test_unselected_invalid_xml_count_does_not_hide_supported_pattern(tmp_path):
     refiner = StrainRefiner(crystal, geometry=geometry)
     assert refiner.refine(path, frame_id=0, pattern=1).success
     assert refiner.refine_many(path)[0].status == "invalid_input"
+
+
+def test_unexpected_preparation_errors_stop_batch(tmp_path, monkeypatch):
+    from lauelab.strain._inputs import _Source
+
+    geometry, crystal, frame, _, _ = frame_case(tmp_path)
+
+    def broken(self, frame_id, pattern):
+        raise TypeError("unexpected preparation defect")
+
+    monkeypatch.setattr(_Source, "extract", broken)
+    with pytest.raises(TypeError, match="preparation defect"):
+        StrainRefiner(crystal, geometry=geometry).refine_many(frame)
+
+
+def test_geometry_rejections_of_one_pattern_are_input_errors(tmp_path):
+    geometry, crystal, frame, _, _ = frame_case(tmp_path)
+    with pytest.raises(InputError, match="detector"):
+        prepare_reflections(frame, pattern=1, geometry=geometry, detector_index=1)
+    with pytest.raises(InputError):
+        # Centroids outside the frame region of this pattern.
+        prepare_reflections(replace(frame, start=(4000, 4000)), pattern=1, geometry=geometry)
