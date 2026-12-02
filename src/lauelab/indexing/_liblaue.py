@@ -7,6 +7,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from os import fspath
 from pathlib import Path
+import tempfile
 from typing import Optional
 import xml.etree.ElementTree as ET
 
@@ -256,16 +257,37 @@ class Geometry:
     def __init__(self, path: str | Path):
         self.path = Path(path)
         try:
-            tree = ET.parse(self.path)
-            # Snapshot at load time: downstream scientific results must not
-            # reread a geometry file that may have changed since construction.
-            self._source_xml = ET.tostring(tree.getroot(), encoding="unicode")
-            detector_ids = [
-                (node.findtext("{*}ID") or "").strip()
-                for node in tree.findall(".//{*}Detectors/{*}Detector")
-            ]
+            data = self.path.read_bytes()
         except OSError as error:
             raise ValueError(f"Failed to load geometry {path}: {error}") from error
+        self._load(data, path)
+
+    @classmethod
+    def _from_bytes(cls, data: bytes, path: str | Path) -> "Geometry":
+        """Load geometry from the file contents another instance read.
+
+        ``path`` is recorded as ``self.path`` but not read, so a geometry
+        sent to another process is the one loaded here even when its file
+        has since changed or been deleted.
+        """
+        geometry = cls.__new__(cls)
+        geometry.path = Path(path)
+        geometry._load(bytes(data), path)
+        return geometry
+
+    def _load(self, data: bytes, path) -> None:
+        # Snapshot at load time: downstream scientific results must not
+        # reread a geometry file that may have changed since construction.
+        # The native reader parses a private copy of the same bytes, so the
+        # snapshot and the loaded calibration always agree.
+        self._source_bytes = data
+        try:
+            root = ET.fromstring(data)
+            self._source_xml = ET.tostring(root, encoding="unicode")
+            detector_ids = [
+                (node.findtext("{*}ID") or "").strip()
+                for node in root.findall(".//{*}Detectors/{*}Detector")
+            ]
         except ET.ParseError:
             # Not an XML document. The native reader also accepts the older
             # "$tag value" geometry format, which has at most one declaration
@@ -277,7 +299,10 @@ class Geometry:
             raise ValueError(f"Failed to load geometry {path}: duplicate detector ID {duplicates[0]!r}")
         error = ffi.new("char[256]")
         library = get_library()
-        handle = library.laue_geometry_from_file(fspath(path).encode(), error, 256)
+        with tempfile.TemporaryDirectory(prefix="lauelab-geometry-") as directory:
+            copy = Path(directory) / (Path(path).name or "geometry")
+            copy.write_bytes(data)
+            handle = library.laue_geometry_from_file(fspath(copy).encode(), error, 256)
         if handle == ffi.NULL:
             message = ffi.string(error).decode(errors="replace")
             raise ValueError(f"Failed to load geometry {path}: {message}")

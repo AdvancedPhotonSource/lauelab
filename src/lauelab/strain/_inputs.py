@@ -4,11 +4,14 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass, field
 import hashlib
 import json
 from numbers import Integral
+import os
 from pathlib import Path
+import threading
 
 import numpy as np
 
@@ -17,7 +20,6 @@ from lauelab.indexing import (
     FrameResult,
     Geometry,
     InputError,
-    validate_results_file,
 )
 from ._tensor import _matrix, _real
 
@@ -109,6 +111,13 @@ class StrainReflections:
     pattern_index: int = 0
     provenance_json: str = field(default="{}", repr=False)
 
+    def __setstate__(self, state):
+        # Pickling (for example from a worker process) drops the read-only flag.
+        for value in state.values():
+            if isinstance(value, np.ndarray):
+                value.setflags(write=False)
+        self.__dict__.update(state)
+
     def __post_init__(self):
         q = _real(self.qhat, "qhat")
         h = _real(self.hkl, "hkl")
@@ -186,31 +195,44 @@ class StrainReflections:
         return json.loads(self.provenance_json)
 
 
-class _Source:
-    """Parse once per call/batch; keep errors before permissive XML truncation."""
+_UNSET = object()
 
-    def __init__(self, source, geometry=None):
+
+class _Source:
+    """Parse once per call/batch; keep errors before permissive XML truncation.
+
+    ``expected`` is the ``(identity, sha256)`` of an indexing-results file
+    that another process already fingerprinted; the file is then checked to
+    be the same one and not hashed again. ``resolved_geometry`` supplies the
+    coordinator's already-resolved calibration (including ``None``) so worker
+    processes never re-read external geometry paths from disk.
+    """
+
+    def __init__(
+        self, source, geometry=None, *, expected=None, resolved_geometry=_UNSET
+    ):
         self.errors = {}
         self.info = {"kind": "memory"}
+        self.file_identity = None
         if isinstance(source, (str, Path)):
-            from lauelab.visualization.results import load_results
             from lauelab.visualization.xml import _load_visualization_xml
 
             path = Path(source)
+            resolved = path.resolve()
             self.info = {
                 "kind": "xml" if path.suffix.lower() == ".xml" else "hdf5",
-                "path": str(path.resolve()),
-                "size_bytes": path.stat().st_size,
+                "path": str(resolved),
             }
             if self.info["kind"] == "xml":
+                self.info["size_bytes"] = resolved.stat().st_size
                 source = _load_visualization_xml(
-                    path, geometry=geometry, pattern_errors=self.errors
+                    resolved, geometry=geometry, pattern_errors=self.errors
                 )
                 self.info["centroid_storage"] = "parsed decimal float64"
             else:
-                validate_results_file(path)
-                source = load_results(path, geometry=geometry)
-                self.info["centroid_storage"] = "float32 (indexing format v1)"
+                source = self._load_results(
+                    path, resolved, geometry, expected, resolved_geometry
+                )
         self.source = source
         if isinstance(source, FrameResult):
             self.frame_ids = (None,)
@@ -228,6 +250,14 @@ class _Source:
             ]
         elif isinstance(source, VisualizationDataset):
             self.frame_ids = source.frame_ids
+            frames = np.asarray(source.pattern_frame_indices)
+            # Parent pattern rows of each frame, recorded with each selection;
+            # validated indexing files store them grouped by frame.
+            self.pattern_offsets = (
+                np.searchsorted(frames, np.arange(len(source.frame_ids) + 1))
+                if np.all(np.diff(frames) >= 0)
+                else None
+            )
             self.keys = [
                 (source.frame_ids[f], int(p))
                 for f, p in zip(source.pattern_frame_indices, source.pattern_indices)
@@ -252,6 +282,62 @@ class _Source:
             raise TypeError(
                 "source must be FrameResult, ResultSet, VisualizationDataset, prepared reflections or an XML/HDF5 path"
             )
+
+    def _load_results(self, path, resolved, geometry, expected, resolved_geometry):
+        """Load an indexing-results file and fingerprint the exact open file.
+
+        Validation, measurement loading, metadata extraction and SHA-256
+        hashing all read from the same open file descriptor, so renaming or
+        switching a symlink mid-read cannot mix bytes from two files.
+        """
+        import h5py
+        from lauelab.indexing.results import _validate_results_handle
+        from lauelab.visualization.results import _load_results_handle
+
+        with open(resolved, "rb") as handle:
+            identity = _file_identity(os.fstat(handle.fileno()))
+            if expected is not None and identity != expected[0]:
+                raise InputError(f"the indexing-results file {path} changed during the scan")
+            with h5py.File(handle, "r") as h5:
+                summary = _validate_results_handle(h5, path)
+                if resolved_geometry is _UNSET:
+                    source = _load_results_handle(h5, path, geometry=geometry)
+                else:
+                    source = _load_results_handle(
+                        h5, path, geometry=resolved_geometry, resolve_geometry=False
+                    )
+                facts = _results_facts(h5)
+            sha256 = expected[1] if expected is not None else _digest(handle, identity)
+            if _file_identity(os.fstat(handle.fileno())) != identity:
+                raise InputError(f"the indexing-results file {path} changed while it was read")
+        self.file_identity = identity
+        self.info.update(
+            size_bytes=identity[2],
+            sha256=sha256,
+            **facts,
+            centroid_storage="float32 (indexing format v1)",
+            format="lauelab-indexing-results",
+            version=summary.version,
+        )
+        return source
+
+    def identity(self, frame_id, pattern):
+        """Return the parent rows of a saved-catalogue pattern, or an empty dict."""
+        row = getattr(self, "pattern_rows", {}).get((frame_id, pattern))
+        if row is None:
+            return {}
+        source = self.source
+        fi = int(source.pattern_frame_indices[row])
+        identity = {
+            "frame_id": frame_id,
+            "frame_index": fi,
+            "source_pattern_row": row,
+            "depth": source.depths[fi],
+            "sample_position": source.sample_positions[fi],
+        }
+        if self.pattern_offsets is not None:
+            identity["frame_pattern_rows"] = self.pattern_offsets[fi : fi + 2]
+        return identity
 
     def extract(self, frame_id, pattern):
         source = self.source
@@ -324,12 +410,11 @@ class _Source:
             {
                 "start": source.starts[fi],
                 "group": source.groups[fi],
-                "depth": source.depths[fi],
                 "detector_id": source.detector_ids[fi],
                 "input_image": source.input_images[fi],
                 "image_shape": source.image_shapes[fi],
                 "source_peak_indices": peak_ids,
-                "frame_id": frame_id,
+                **self.identity(frame_id, pattern),
             },
             source.geometry,
         )
@@ -376,8 +461,9 @@ def prepare_reflections(
 
     Notes
     -----
-    Invalid selected inputs raise InputError, ValueError or TypeError. File
-    I/O errors propagate. Raw directions can be passed to refine_deviatoric
+    Malformed selected inputs raise InputError; an unreadable geometry file
+    raises ValueError and arguments of a wrong type TypeError. File I/O
+    errors propagate. Raw directions can be passed to refine_deviatoric
     without geometry.
     """
     pattern = _index(pattern, "pattern")
@@ -443,7 +529,10 @@ def prepare_reflections(
                 raise InputError("select a physical detector_index explicitly")
             detector_index = active[0]
     detector_index = _index(detector_index, "detector_index")
-    detector = calibration.detector(detector_index)
+    try:
+        detector = calibration.detector(detector_index)
+    except ValueError as error:
+        raise InputError(str(error)) from error
     if detector_id and detector.detector_id != detector_id:
         raise InputError("detector selection conflicts with measured frame metadata")
     effective_depth = depth if depth is not None else meta.get("depth")
@@ -452,13 +541,17 @@ def prepare_reflections(
     if effective_depth is not None and not np.isfinite(effective_depth):
         effective_depth = None
     start, group = tuple(meta["start"]), tuple(meta["group"])
-    qhat = calibration.pixels_to_q(
-        xy,
-        detector_index=detector_index,
-        start=start,
-        group=group,
-        depth=effective_depth,
-    )
+    try:
+        qhat = calibration.pixels_to_q(
+            xy,
+            detector_index=detector_index,
+            start=start,
+            group=group,
+            depth=effective_depth,
+        )
+    except ValueError as error:
+        # Invalid centroids or frame region of this pattern.
+        raise InputError(str(error)) from error
     provenance = {
         "source": context.info,
         "selection": meta,
@@ -482,7 +575,7 @@ def prepare_reflections(
             )
         },
         "geometry_xml": calibration._source_xml,
-        "geometry_path": str(calibration.path),
+        "geometry_path": _geometry_path(calibration),
         "centroid_sha256": hashlib.sha256(
             np.ascontiguousarray(xy).tobytes()
         ).hexdigest(),
@@ -497,6 +590,81 @@ def prepare_reflections(
         pattern,
         _json(provenance),
     )
+
+
+def _file_identity(stat):
+    """Return what identifies one version of a file: device, inode, size and times."""
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+
+# SHA-256 of recently read files by identity, so that refitting a pattern of
+# an unchanged file does not hash it again. A replaced or rewritten file has
+# another identity.
+_DIGESTS = OrderedDict()
+_DIGESTS_LOCK = threading.Lock()
+_DIGESTS_LIMIT = 32
+
+
+def _digest(handle, identity):
+    """Return the SHA-256 of an open file, from the cache when unchanged."""
+    with _DIGESTS_LOCK:
+        if identity in _DIGESTS:
+            _DIGESTS.move_to_end(identity)
+            return _DIGESTS[identity]
+    sha256 = _sha256(handle)
+    if _file_identity(os.fstat(handle.fileno())) != identity:
+        raise InputError("the indexing-results file changed while it was hashed")
+    with _DIGESTS_LOCK:
+        _DIGESTS[identity] = sha256
+        while len(_DIGESTS) > _DIGESTS_LIMIT:
+            _DIGESTS.popitem(last=False)
+    return sha256
+
+
+def _sha256(handle):
+    """Return the SHA-256 of an open binary file, read from its start."""
+    digest = hashlib.sha256()
+    handle.seek(0)
+    while block := handle.read(1 << 23):
+        digest.update(block)
+    return digest.hexdigest()
+
+
+def _results_facts(source):
+    """Return the catalogue facts recorded with each fit from an open HDF5 file."""
+    import h5py
+
+    ids = source["frames/frame_ids"]
+    method = source["run"].attrs.get("program") if "run" in source else None
+    return {
+        "indexing_method": None if method is None else str(method),
+        "centroid_dtype": str(source["peaks/fit_x"].dtype),
+        "frame_id_dtype": (
+            "text" if h5py.check_string_dtype(ids.dtype) is not None else "int32"
+        ),
+    }
+
+
+def _geometry_path(geometry):
+    """Return the recorded path of a geometry, None for one embedded in a file."""
+    # Geometry embedded in a results file is read through a temporary file
+    # whose path identifies nothing; its XML is recorded instead.
+    if hasattr(geometry, "_temporary_directory") or getattr(geometry, "_embedded", False):
+        return None
+    return str(geometry.path)
+
+
+def _geometry_snapshot(geometry):
+    """Return what rebuilds ``geometry`` exactly in another process."""
+    return geometry._source_bytes, _geometry_path(geometry)
+
+
+def _geometry_from_snapshot(snapshot):
+    data, path = snapshot
+    geometry = Geometry._from_bytes(data, "embedded" if path is None else path)
+    if path is None:
+        geometry._embedded = True
+    return geometry
 
 
 def _active(geometry, index):

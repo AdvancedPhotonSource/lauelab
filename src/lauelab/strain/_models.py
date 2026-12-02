@@ -11,6 +11,7 @@ from lauelab.indexing.errors import InputError
 from ._inputs import StrainReflections, _provenance, _readonly
 from ._layout import STATUSES
 from ._tensor import (
+    principal_strains,
     _cell_parameters,
     _coordinates,
     _mask,
@@ -60,6 +61,18 @@ class StrainResult:
         Joint Jacobian condition number; infinity when unavailable.
     provenance_json : str
         JSON snapshot of effective model, optimizer settings and conventions.
+    kept : numpy.ndarray
+        Boolean ``(n,)`` mask of the reflections in the reported fit. All
+        true unless an angular-residual cutoff removed reflections.
+    trim_skipped : bool
+        True when a cutoff would have left too few reflections, so the
+        reported fit uses all of them.
+    initial_angular_residual_deg : numpy.ndarray or None
+        Angular errors of the fit to all reflections, ``(n,)`` in degrees,
+        which the cutoff compares. NaN where unavailable; None when no
+        cutoff was configured. With them, ``kept`` and ``trim_skipped``
+        must be those that ``max_residual_deg``, ``min_reflections`` and
+        ``cutoff_outcome`` of the provenance give.
     """
 
     status: str
@@ -81,6 +94,16 @@ class StrainResult:
     condition_number: float
     nfev: int
     provenance_json: str = field(default="{}", repr=False)
+    kept: np.ndarray | None = field(default=None, repr=False)
+    trim_skipped: bool = False
+    initial_angular_residual_deg: np.ndarray | None = field(default=None, repr=False)
+
+    def __setstate__(self, state):
+        # Pickling (for example from a worker process) drops the read-only flag.
+        for value in state.values():
+            if isinstance(value, np.ndarray):
+                value.setflags(write=False)
+        self.__dict__.update(state)
 
     def __post_init__(self):
         if self.status not in STATUSES:
@@ -113,6 +136,32 @@ class StrainResult:
                 )
             object.__setattr__(self, name, _readonly(value))
         _matrix(self.reference_reciprocal, "reference_reciprocal")
+        kept = np.ones(n, dtype=bool) if self.kept is None else np.asarray(self.kept)
+        if kept.dtype != np.bool_ or kept.shape != (n,):
+            raise InputError(f"kept must be a boolean array with shape ({n},)")
+        object.__setattr__(self, "kept", _readonly(kept, bool))
+        if not isinstance(self.trim_skipped, (bool, np.bool_)):
+            raise InputError("trim_skipped must be boolean")
+        object.__setattr__(self, "trim_skipped", bool(self.trim_skipped))
+        initial = self.initial_angular_residual_deg
+        if initial is not None:
+            initial = np.asarray(initial)
+            if (
+                initial.dtype.kind not in "iuf"
+                or initial.shape != (n,)
+                or np.isinf(initial).any()
+                or np.any(initial < 0)
+            ):
+                raise InputError(
+                    f"initial_angular_residual_deg must be nonnegative with shape ({n},), without infinities"
+                )
+            object.__setattr__(self, "initial_angular_residual_deg", _readonly(initial))
+        elif self.trim_skipped or not kept.all():
+            raise InputError("a residual cutoff result requires initial residuals")
+        if self.trim_skipped and not kept.all():
+            raise InputError("a skipped cutoff retains every reflection")
+        if not kept.all() and not np.isfinite(initial[kept]).all():
+            raise InputError("kept reflections require finite initial residuals")
         for name in ("n_parameters", "rank", "nfev"):
             value = getattr(self, name)
             if (
@@ -125,12 +174,12 @@ class StrainResult:
             raise InputError("parameter/rank diagnostics disagree with the fit mask")
         if np.isnan(self.condition_number) or self.condition_number < 1:
             raise InputError("condition_number must be >=1 or infinity")
-        _provenance(self.provenance_json)
+        provenance = _provenance(self.provenance_json)
         if self.success:
             _matrix(self.reciprocal)
             if (
                 self.measurements.initial_reciprocal is None
-                or 2 * n <= self.n_parameters
+                or 2 * self.n_reflections_kept <= self.n_parameters
             ):
                 raise InputError(
                     "a converged result requires a starting lattice and redundant measurements"
@@ -203,6 +252,73 @@ class StrainResult:
             raise InputError(
                 "unsuccessful results must mark the tensor unavailable with NaNs"
             )
+        self._check_cutoff(provenance)
+
+    def _check_cutoff(self, provenance):
+        """Check kept and trim_skipped against the recorded cutoff and its outcome."""
+        limit = provenance.get("max_residual_deg")
+        initial = self.initial_angular_residual_deg
+        if initial is None:
+            if limit is not None:
+                raise InputError("a residual cutoff result requires initial residuals")
+            return
+        minimum = provenance.get("min_reflections")
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, (int, float))
+            or not np.isfinite(limit)
+            or limit < 0
+            or (
+                minimum is not None
+                and (isinstance(minimum, bool) or not isinstance(minimum, int) or minimum < 1)
+            )
+        ):
+            raise InputError(
+                "initial residuals require the recorded max_residual_deg and min_reflections"
+            )
+        outcome = provenance.get("cutoff_outcome")
+        kept, n = self.kept, len(self.kept)
+        n_kept = int(kept.sum())
+        with np.errstate(invalid="ignore"):
+            candidates = initial <= limit
+        n_candidates = int(candidates.sum())
+        too_few = n_candidates < (minimum or 0) or 2 * n_candidates <= self.n_parameters
+        # Without a second fit the reported fit is the one that was compared.
+        same_fit = np.array_equal(initial, self.angular_residual_deg, equal_nan=True)
+        if outcome == "refit":
+            valid = (
+                np.array_equal(kept, candidates)
+                and n_kept < n
+                and not too_few
+                and not self.trim_skipped
+            )
+        elif outcome == "guardrail":
+            valid = (
+                n_candidates < n
+                and too_few
+                and kept.all()
+                and self.trim_skipped
+                and self.success
+                and same_fit
+            )
+        elif outcome == "none_rejected":
+            valid = (
+                n_candidates == n
+                and kept.all()
+                and not self.trim_skipped
+                and self.success
+                and same_fit
+            )
+        elif outcome == "initial_fit_failed":
+            valid = (
+                not self.success and kept.all() and not self.trim_skipped and same_fit
+            )
+        else:
+            raise InputError(f"unknown cutoff_outcome {outcome!r}")
+        if not valid:
+            raise InputError(
+                f"kept, trim_skipped and residuals disagree with cutoff_outcome {outcome!r}"
+            )
 
     @property
     def success(self):
@@ -222,11 +338,44 @@ class StrainResult:
 
     @property
     def rms_error_deg(self):
-        return (
-            float(np.sqrt(np.mean(self.angular_residual_deg**2)))
-            if len(self.angular_residual_deg)
-            else np.nan
-        )
+        """RMS angular error over all input reflections, in degrees."""
+        return _rms(self.angular_residual_deg)
+
+    @property
+    def rms_kept_error_deg(self):
+        """RMS angular error over the kept reflections, in degrees."""
+        return _rms(self.angular_residual_deg[self.kept])
+
+    @property
+    def n_reflections_input(self):
+        """Number of prepared input reflections."""
+        return len(self.kept)
+
+    @property
+    def n_reflections_kept(self):
+        """Number of reflections in the reported fit."""
+        return int(self.kept.sum())
+
+    @property
+    def principal_strains(self):
+        """Signed principal strains ``[min, mid, max]``, shape ``(3,)``.
+
+        Eigenvalues of the deviatoric tensor; the same in every frame. NaN
+        for an unsuccessful fit.
+        """
+        values = principal_strains(self.tensor)
+        values.setflags(write=False)
+        return values
+
+    @property
+    def max_shear_strain(self):
+        """Half the difference of the largest and smallest principal strains.
+
+        Tensor shear, without engineering-shear doubling; NaN for an
+        unsuccessful fit.
+        """
+        values = self.principal_strains
+        return float(0.5 * (values[2] - values[0]))
 
     def tensor_in(self, coordinates="beamline"):
         """Return tensor components in a named Igor frame without refitting."""
@@ -266,22 +415,62 @@ class StrainResult:
 
     @property
     def reflections(self):
-        """Return an immutable notebook Table of aligned inputs/predictions."""
-        from lauelab.visualization.tables import Table
+        """Return an immutable notebook Table of aligned inputs/predictions.
 
+        ``kept`` marks the reflections in the reported fit, and
+        ``initial_angular_residual_deg`` is NaN when no cutoff was configured.
+        """
         data = self.measurements
-        columns = {
-            "peak_index": data.peak_indices,
-            "angular_residual_deg": self.angular_residual_deg,
-            "predicted_energy_kev": self.predicted_energy_kev,
-        }
-        for i, name in enumerate(("h", "k", "l")):
-            columns[name] = data.hkl[:, i]
-        for i, name in enumerate(("x", "y")):
-            columns[f"measured_{name}_px"] = data.xy[:, i]
-            columns[f"predicted_{name}_px"] = self.predicted_xy[:, i]
-            columns[f"residual_{name}_px"] = self.predicted_xy[:, i] - data.xy[:, i]
-        for i, name in enumerate("xyz"):
-            columns[f"measured_qhat_{name}"] = data.qhat[:, i]
-            columns[f"predicted_qhat_{name}"] = self.predicted_qhat[:, i]
-        return Table(columns)
+        initial = self.initial_angular_residual_deg
+        return _reflection_table(
+            peak_index=data.peak_indices,
+            hkl=data.hkl,
+            measured_xy=data.xy,
+            predicted_xy=self.predicted_xy,
+            measured_qhat=data.qhat,
+            predicted_qhat=self.predicted_qhat,
+            angular_residual_deg=self.angular_residual_deg,
+            initial_angular_residual_deg=(
+                np.full(len(data.hkl), np.nan) if initial is None else initial
+            ),
+            predicted_energy_kev=self.predicted_energy_kev,
+            kept=self.kept,
+        )
+
+
+def _rms(values):
+    return float(np.sqrt(np.mean(values**2))) if len(values) else np.nan
+
+
+def _reflection_table(
+    *,
+    peak_index,
+    hkl,
+    measured_xy,
+    predicted_xy,
+    measured_qhat,
+    predicted_qhat,
+    angular_residual_deg,
+    initial_angular_residual_deg,
+    predicted_energy_kev,
+    kept,
+):
+    from lauelab.visualization.tables import Table
+
+    columns = {
+        "peak_index": peak_index,
+        "kept": kept,
+        "angular_residual_deg": angular_residual_deg,
+        "initial_angular_residual_deg": initial_angular_residual_deg,
+        "predicted_energy_kev": predicted_energy_kev,
+    }
+    for i, name in enumerate(("h", "k", "l")):
+        columns[name] = hkl[:, i]
+    for i, name in enumerate(("x", "y")):
+        columns[f"measured_{name}_px"] = measured_xy[:, i]
+        columns[f"predicted_{name}_px"] = predicted_xy[:, i]
+        columns[f"residual_{name}_px"] = predicted_xy[:, i] - measured_xy[:, i]
+    for i, name in enumerate("xyz"):
+        columns[f"measured_qhat_{name}"] = measured_qhat[:, i]
+        columns[f"predicted_qhat_{name}"] = predicted_qhat[:, i]
+    return Table(columns)

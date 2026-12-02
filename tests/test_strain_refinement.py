@@ -189,3 +189,26 @@ def test_configured_refiner_replacement_does_not_change_original():
     assert refiner.coordinates == "beamline" and changed.coordinates == "crystal"
     with pytest.raises(AttributeError, match="replace"):
         refiner.fit = "000000"
+
+
+def test_result_principal_strains_and_max_shear_are_frame_invariant():
+    ref, _, initial, q, expected = case(Cell(0.4, 0.5, 0.6, 78, 82, 104))
+    values = []
+    for coordinates in ("crystal", "beamline", "xhf", "sample"):
+        result = refine_deviatoric(
+            q, HKL, reference=ref, initial_reciprocal=initial, coordinates=coordinates
+        )
+        assert result.success
+        values.append(result.principal_strains)
+        assert not result.principal_strains.flags.writeable
+        assert result.max_shear_strain == pytest.approx(
+            0.5 * (result.principal_strains[2] - result.principal_strains[0]), abs=0
+        )
+    np.testing.assert_allclose(values, [np.linalg.eigvalsh(expected)] * 4, atol=1e-12)
+
+
+def test_failed_fit_has_unavailable_principal_strains():
+    ref, _, initial, q, _ = case()
+    result = refine_deviatoric(q[:3], HKL[:3], reference=ref, initial_reciprocal=initial)
+    assert np.isnan(result.principal_strains).all()
+    assert np.isnan(result.max_shear_strain)

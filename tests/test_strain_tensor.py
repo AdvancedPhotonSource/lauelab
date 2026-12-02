@@ -5,7 +5,7 @@ import pytest
 from scipy.spatial.transform import Rotation
 
 from lauelab.indexing import Cell, Crystal, InputError
-from lauelab.strain import strain_from_reciprocal, transform_strain
+from lauelab.strain import principal_strains, strain_from_reciprocal, transform_strain
 from strain_cases import case, direct
 
 
@@ -116,3 +116,35 @@ def test_invalid_lattice_cannot_produce_plausible_strain(b):
 def test_coordinate_transform_rejects_nonorthonormal_or_left_handed_basis(rotation):
     with pytest.raises(InputError):
         transform_strain(np.zeros((3, 3)), rotation)
+
+
+def test_principal_strains_of_a_diagonal_tensor_are_its_sorted_diagonal():
+    tensor = np.diag([0.002, -0.003, 0.001])
+    np.testing.assert_array_equal(principal_strains(tensor), [-0.003, 0.001, 0.002])
+
+
+@pytest.mark.parametrize(
+    "cell",
+    [Cell(0.35, 0.35, 0.35), Cell(0.4, 0.5, 0.6, 78, 82, 104)],
+)
+def test_principal_strains_are_frame_invariant_eigenvalues_of_sheared_tensors(cell):
+    cell, b, _, _, expected = case(cell, finite=True)
+    assert np.count_nonzero(expected - np.diag(np.diag(expected))) == 6
+    rotations = Rotation.from_rotvec([[0.3, -1.2, 0.4], [2.0, 0.1, -0.5]]).as_matrix()
+    frames = np.concatenate([expected[None], transform_strain(expected, rotations)])
+    values = principal_strains(frames)
+    assert values.shape == (3, 3)
+    reference = np.sort(np.linalg.eigvals(expected).real)
+    np.testing.assert_allclose(values, np.broadcast_to(reference, (3, 3)), atol=1e-16)
+    assert np.all(np.diff(values, axis=1) >= 0)
+    np.testing.assert_allclose(values.sum(axis=1), 0, atol=1e-16)
+
+
+def test_unavailable_tensors_give_nan_principal_strains_and_bad_input_errors():
+    tensor = np.stack([np.diag([0.001, 0.0, -0.001]), np.full((3, 3), np.nan)])
+    values = principal_strains(tensor)
+    np.testing.assert_array_equal(values[0], [-0.001, 0.0, 0.001])
+    assert np.isnan(values[1]).all()
+    for bad in (np.triu(np.ones((3, 3))), np.full((3, 3), np.inf), np.ones((3, 2))):
+        with pytest.raises(InputError):
+            principal_strains(bad)
