@@ -29,7 +29,7 @@ Install the package, then follow one frame through indexing, visualization, and 
 - [Install lauelab](installation.md)
 - [Index your first frame](quickstart.md)
 - [Reconstruct a wire scan](guides/reconstruction.md)
-- [Plot monochromatic intensity versus Q](guides/energy.md)
+- [Reduce monochromatic images and energy scans to intensity versus Q](guides/energy.md)
 - [Prepare maps, figures, and tables](guides/visualization.md)
 - [Simulate reflections for an indexed orientation](guides/simulation.md)
 - [Refine deviatoric lattice strain](guides/strain.md)

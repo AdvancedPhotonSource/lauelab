@@ -266,6 +266,7 @@ def test_units_and_extended_float_metadata_survive_round_trip(tmp_path, mode, un
 def test_documented_layout_paths_match_registry():
     import re
     text = (Path(__file__).parents[1]/"docs/development/energy-format.md").read_text()
+    text = text[:text.index("## Q-scan format")]  # the Q-distribution section
     paths = set(re.findall(r"\| `((?:profile|parameters|geometry|provenance)/[^`]+)` \|", text))
     assert paths == {*(f"profile/{name}" for name in _layout.PROFILE), *list(_layout.SETTINGS)}
 
