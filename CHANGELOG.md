@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
 Energy scans and Q-peak fits in `lauelab.energy`, derived from LaueGo `EnergyScansN.ipf`:
 

@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "lauelab"
-version = "0.3.0"
+version = "0.4.0"
 description = "A package for Laue diffraction analysis including indexing and reconstruction"
 readme = "README.md"
 # Argonne BSD-style terms (LICENSE); the native code includes MINPACK routines
