@@ -1,4 +1,4 @@
-# Q-distribution HDF5 format
+# Q-distribution and Q-scan HDF5 formats
 
 An HDF5 Q-distribution file contains one profile, its processing settings and its provenance. Source image, dark and mask pixels are stored separately. Use {func}`~lauelab.energy.save_q_distribution`, {func}`~lauelab.energy.load_q_distribution` and {func}`~lauelab.energy.validate_q_distribution_file` to write, read and validate a profile. Loading and plotting require no source files.
 
@@ -63,3 +63,39 @@ JSON is standard UTF-8 without nonstandard numeric NaN or Infinity tokens. Unuse
 The writer creates a unique `.partial` file in the destination directory, closes and validates it, then publishes it with `publish_file`. Publication raises `FileExistsError` for an existing destination unless `overwrite=True`. On filesystems supporting hard links, this check is atomic against a competing publisher. The helper uses a checked rename fallback on other filesystems. If writing, validation or publication fails, the writer removes only its own temporary file.
 
 CSV output contains the five profile columns, a comment header for units and corrections, and `nan` for unavailable values. Skip lines beginning with `#` when parsing. Use HDF5 when you need the complete provenance; CSV contains only numerical values and the correction summary.
+
+(q-scan-format)=
+## Q-scan format
+
+A Q-scan file contains the profiles of an energy scan, the coordinates of its positions, one row of values per input frame, the processing settings and the provenance. Use {func}`~lauelab.energy.save_q_scan`, {func}`~lauelab.energy.load_q_scan` and {func}`~lauelab.energy.validate_q_scan_file`. Root attributes are `format="lauelab-q-scan"`, integer `version=1`, `lauelab_version`, and UTC `created`. The complete dataset registry is `lauelab.energy._scan_layout`. Shapes use $n_q$ Q centers, $n_p$ positions and $n_f$ frames.
+
+| Path | dtype | Shape | Units | Meaning |
+|---|---|---|---|---|
+| `q_nm_inv` | float64 | $(n_q,)$ | `1/nm` | Uniform, increasing Q centers |
+| `profiles/intensity_mean` | float64 | $(n_p,n_q)$ | By correction mode | Mean of normalized corrected samples |
+| `profiles/intensity_sum` | float64 | $(n_p,n_q)$ | By correction mode | Sum of normalized corrected samples |
+| `profiles/pixel_count` | int64 | $(n_p,n_q)$ | None | Pixel samples over all frames |
+| `profiles/nonfinite_pixel_count` | int64 | $(n_p,n_q)$ | None | Nonfinite samples |
+| `positions/sample_position_um` | float64 | $(n_p,3)$ | `um` | Recorded `(x, y, z)`, NaN when absent or not common |
+| `positions/depth_um` | float64 | $(n_p,)$ | `um` | Recorded or explicit depth, NaN under the same rule |
+| `positions/frame_count` | int64 | $(n_p,)$ | None | Frames per position |
+| `frames/position_index` | int64 | $(n_f,)$ | None | Position of each frame |
+| `frames/energy_kev` | float64 | $(n_f,)$ | `keV` | Photon energy |
+| `frames/depth_um` | float64 | $(n_f,)$ | `um` | Depth used for Q |
+| `frames/sample_position_um` | float64 | $(n_f,3)$ | `um` | Recorded `(x, y, z)`, NaN when absent |
+| `frames/normalization_factor` | float64 | $(n_f,)$ | None for raw, `1/s` for exposure-only, `unspecified` for I0 | Intensity factor |
+| `frames/exposure_seconds` | float64 | $(n_f,)$ | `s` | NaN when unused |
+| `frames/i0_counts` | float64 | $(n_f,)$ | `unspecified` | NaN when unused |
+| `frames/scaler_count_time_seconds` | float64 | $(n_f,)$ | `s` | NaN when unused |
+| `frames/i0_gain` | float64 | $(n_f,)$ | `unspecified` | NaN when unused |
+| `frames/pixel_count` | int64 | $(n_f,)$ | None | Pixels of the frame assigned to the grid |
+| `parameters/start` | int64 | `(2,)` | `pixel` | Common full-detector origin |
+| `parameters/group` | int64 | `(2,)` | None | Common grouping |
+| `parameters/roi` | int64 | `(4,)` | `pixel` | Half-open `(y0, y1, x0, x1)` |
+| `parameters/hc_kev_nm` | float64 | scalar | `keV nm` | |
+| `parameters/normalization` | UTF-8 text | scalar | None | Correction mode |
+| `parameters/position_tolerance_um` | float64 | scalar | `um` | Grouping tolerance |
+
+The `geometry/` datasets and `provenance/json` are those of the Q-distribution format. The provenance contains the settings, the grid and its estimate, the grouping, the mask and dark identities, the diagnostics, the reconstruction settings of each point file once, and one entry per frame with its source identity and content hash, file and supplied metadata, stored processing values and normalization.
+
+The validator checks the format, the dataset shapes, dtypes and units, and the settings against the provenance. It recalculates each frame's normalization factor from its recorded quantities and compares it with the stored factor and the `frames/` quantities. It recalculates each frame's energy, depth and sample position from the recorded file and supplied metadata, groups the frames into positions again with the recorded settings, and recalculates the position coordinates; each must equal the stored value. It checks that the frame counts equal the number of frames per position, that the occupancy of each position equals the sum of its frames' pixel counts, and that the total occupancy equals the recorded diagnostics. It reads the profile arrays in blocks of rows and applies the empty and contaminated bin rules of the Q-distribution format. The allocation guard $n_p\times n_q\le$ `max_bins` (default 20,000,000) is checked before profile arrays are read. Publication follows the rules above; there is no CSV export.

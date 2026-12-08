@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+Energy scans and Q-peak fits in `lauelab.energy`, derived from LaueGo `EnergyScansN.ipf`:
+
+- `q_scan` reduces the frames of an energy scan (a `ScanReader`, or a list of arrays, HDF5 frames and `ScanFrame` references) to one Q profile per sample position, with per-frame normalization, a shared Q grid and positions grouped by recorded coordinates, `group_by` or `position_labels`. It returns a `QScan` with per-frame energies, depths, positions and normalization factors.
+- `save_q_scan`, `load_q_scan` and `validate_q_scan_file` write, read and check the new `lauelab-q-scan` HDF5 format, version 1.
+- `fit_q_peaks` fits a Lorentzian, Gaussian or Voigt peak and a constant background to profiles of shape `(..., n_q)`, with Igor's half-maximum window or an explicit window, standard errors, and the lattice strain `d/d0 - 1` for a reference spacing. A fit with a non-positive amplitude is reported as `no_peak`.
+
 ## 0.3.0
 
 Strain refinement in `lauelab.strain`:

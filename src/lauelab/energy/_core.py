@@ -59,7 +59,10 @@ def _json_text(value):
 
 def _intensity_units(provenance):
     mode = provenance.get("normalization", {}).get("mode", "none")
-    units = provenance.get("effective_metadata", {}).get("intensity_units")
+    return _units_label(mode, provenance.get("effective_metadata", {}).get("intensity_units"))
+
+
+def _units_label(mode, units):
     if mode == "i0" or units in (None, "unspecified"):
         return "unspecified"
     if not isinstance(units, str) or not units:
@@ -214,6 +217,28 @@ class QDistribution:
         return _intensity_units(self.provenance)
 
 
+def _declaration(monochromatic):
+    if monochromatic is not None and not isinstance(monochromatic, (bool, np.bool_)):
+        raise InputError("monochromatic must be True, False or None")
+    return None if monochromatic is None else bool(monochromatic)
+
+
+def _beam(file_metadata, supplied, energy_kev, monochromatic, monochromatic_reason):
+    """Return effective metadata and the photon energy of one qualified monochromatic image."""
+    effective = {**file_metadata, **supplied}
+    units = effective.get("intensity_units")
+    if units is not None and (not isinstance(units, str) or not units):
+        raise InputError("intensity_units must be a nonempty string when supplied")
+    energy = _number(energy_kev if energy_kev is not None else effective.get("energy_kev"), "energy_kev", positive=True)
+    recorded_white = any(_has_white_mode(values) for values in (file_metadata, supplied))
+    if monochromatic is False or (monochromatic is None and _mode(effective.get("mono_mode")) != "monochromatic"):
+        raise InputError("monochromatic illumination must be established by mono_mode or an explicit declaration")
+    if recorded_white and not (monochromatic is True and isinstance(monochromatic_reason, str) and monochromatic_reason.strip()):
+        raise InputError("white-beam metadata requires monochromatic=True and a recorded monochromatic_reason")
+    effective["energy_kev"] = energy
+    return effective, energy
+
+
 def _metadata(value):
     try:
         return value.as_dict() if isinstance(value, FrameMetadata) else dict(value or {})
@@ -289,18 +314,33 @@ def _blocks(bounds, mask):
             yield ys, xs
 
 
-def _q(pixels, detector, depth, energy):
+def _ray_factor(pixels, detector, depth):
+    """Return |k_f - k_i| for unit rays: Q is this factor times 2*pi*E/hc."""
     try:
         with np.errstate(over="raise", invalid="raise", divide="raise"):
             rays = detector.pixel_to_lab(pixels) - np.array([0.0, 0.0, depth])
             rays /= np.linalg.norm(rays, axis=-1, keepdims=True)
             rays[..., 2] -= 1
-            q = (2*np.pi*energy/HC_KEV_NM)*np.linalg.norm(rays, axis=-1)
+            return np.linalg.norm(rays, axis=-1)
+    except FloatingPointError as error:
+        raise InputError("geometry/energy produced an invalid or overflowing scattering vector") from error
+
+
+def _q_from_factor(factor, energy):
+    # The same expression for one image and for a scan keeps bin membership
+    # bit-identical between q_distribution and q_scan.
+    try:
+        with np.errstate(over="raise", invalid="raise"):
+            q = (2*np.pi*energy/HC_KEV_NM)*factor
     except FloatingPointError as error:
         raise InputError("geometry/energy produced an invalid or overflowing scattering vector") from error
     if not np.isfinite(q).all():
         raise InputError("geometry/energy produced nonfinite Q coordinates")
     return q
+
+
+def _q(pixels, detector, depth, energy):
+    return _q_from_factor(_ray_factor(pixels, detector, depth), energy)
 
 
 def _detector(geometry, detector_index, detector_id, metadata_id):
@@ -333,6 +373,33 @@ def _detector(geometry, detector_index, detector_id, metadata_id):
         return detector_index, geometry.detector(detector_index)
     except (TypeError, ValueError, OverflowError) as error:
         raise InputError(f"detector_index {detector_index!r} is not an active detector slot") from error
+
+
+def _load_dark(dark, dark_metadata):
+    """Read a dark image once; return image, processing, effective metadata and provenance."""
+    dark_image, dark_file_meta, dark_processing, dark_identity = _source(dark)
+    dark_effective = {**dark_file_meta, **_metadata(dark_metadata)}
+    info = {**_identity(dark_image, dark_identity), "file_metadata": dark_file_meta,
+            "effective_metadata": dark_effective, "processing": dark_processing}
+    return dark_image, dark_processing, dark_effective, info
+
+
+def _match_dark(dark_shape, dark_processing, dark_effective, shape, start, group, detector_id, effective):
+    """Raise unless a dark matches one frame's pixels, detector, exposure and units."""
+    if tuple(dark_shape) != tuple(shape):
+        raise InputError("dark must match the full stored frame shape")
+    for name, value in (("start", start), ("group", group)):
+        if name in dark_processing and tuple(dark_processing[name]) != value:
+            raise InputError(f"dark {name} does not match the primary frame")
+    if dark_effective.get("detector_id") not in (None, detector_id):
+        raise InputError("dark detector_id does not match the primary detector")
+    for name in ("exposure_seconds", "intensity_units"):
+        left, right = effective.get(name), dark_effective.get(name)
+        if left is not None and right is not None:
+            if name == "exposure_seconds":
+                left, right = _number(left, name, positive=True), _number(right, f"dark {name}", positive=True)
+            if left != right:
+                raise InputError(f"dark {name} does not match the primary frame; no automatic rescaling")
 
 
 def _geometry(geometry):
@@ -369,6 +436,31 @@ def _normalization(mode, metadata):
         raise InputError("normalization factor must be positive and representable in float64")
     settings["factor"] = factor
     return settings
+
+
+def _assign(q, q_first, q_last, step, n):
+    """Return the positions in q of in-grid samples and their nearest-center indices."""
+    # Compare in Q coordinates before division to avoid overflowing
+    # a floating bin index for an explicit, very narrow distant grid.
+    nearby = (q >= q_first-step) & (q <= q_last+step)
+    rounded = _round_igor((q[nearby]-q_first)/step)
+    kept = (rounded >= 0) & (rounded < n)
+    return np.flatnonzero(nearby)[kept], rounded[kept].astype(np.int64)
+
+
+def _accumulate(image, dark_image, ys, xs, indices, sums, counts, bad):
+    """Add dark-corrected pixel values, occupancy and nonfinite counts to the bins in place."""
+    n = len(sums)
+    values = image[ys, xs].astype(np.float64)
+    if dark_image is not None:
+        values -= dark_image[ys, xs].astype(np.float64)
+    invalid = ~np.isfinite(values)
+    block_sum = np.bincount(indices, weights=np.where(invalid, 0, values), minlength=n)
+    if not np.isfinite(block_sum).all():
+        raise InputError("finite intensity sum overflows float64")
+    sums += block_sum
+    counts += np.bincount(indices, minlength=n)
+    bad += np.bincount(indices[invalid], minlength=n)
 
 
 def q_distribution(
@@ -448,21 +540,8 @@ def q_distribution(
     limit = _count(max_bins, "max_bins")
     image, file_metadata, processing, source_identity = _source(frame)
     supplied = _metadata(metadata)
-    effective = {**file_metadata, **supplied}
-    units = effective.get("intensity_units")
-    if units is not None and (not isinstance(units, str) or not units):
-        raise InputError("intensity_units must be a nonempty string when supplied")
-    energy = _number(energy_kev if energy_kev is not None else effective.get("energy_kev"), "energy_kev", positive=True)
-    if monochromatic is not None and not isinstance(monochromatic, (bool, np.bool_)):
-        raise InputError("monochromatic must be True, False or None")
-    if monochromatic is not None:
-        monochromatic = bool(monochromatic)
-    recorded_white = any(_has_white_mode(values) for values in (file_metadata, supplied))
-    if monochromatic is False or (monochromatic is None and _mode(effective.get("mono_mode")) != "monochromatic"):
-        raise InputError("monochromatic illumination must be established by mono_mode or an explicit declaration")
-    if recorded_white and not (monochromatic is True and isinstance(monochromatic_reason, str) and monochromatic_reason.strip()):
-        raise InputError("white-beam metadata requires monochromatic=True and a recorded monochromatic_reason")
-    effective["energy_kev"] = energy
+    monochromatic = _declaration(monochromatic)
+    effective, energy = _beam(file_metadata, supplied, energy_kev, monochromatic, monochromatic_reason)
     requested = {"start": start, "group": group, "depth": depth, "energy_kev": energy_kev}
     start = _pair(processing.get("start", start), "start", 0)
     group = _pair(processing.get("group", group), "group", 1)
@@ -482,24 +561,9 @@ def q_distribution(
     normalization_info = _normalization(normalization, effective)
     dark_image, dark_info = None, None
     if dark is not None:
-        dark_image, dark_file_meta, dark_processing, dark_identity = _source(dark)
-        dark_effective = {**dark_file_meta, **_metadata(dark_metadata)}
-        if dark_image.shape != image.shape:
-            raise InputError("dark must match the full stored frame shape")
-        for name, value in (("start", start), ("group", group)):
-            if name in dark_processing and tuple(dark_processing[name]) != value:
-                raise InputError(f"dark {name} does not match the primary frame")
-        if dark_effective.get("detector_id") not in (None, detector.detector_id):
-            raise InputError("dark detector_id does not match the primary detector")
-        for name in ("exposure_seconds", "intensity_units"):
-            left, right = effective.get(name), dark_effective.get(name)
-            if left is not None and right is not None:
-                if name == "exposure_seconds":
-                    left, right = _number(left, name, positive=True), _number(right, f"dark {name}", positive=True)
-                if left != right:
-                    raise InputError(f"dark {name} does not match the primary frame; no automatic rescaling")
-        dark_info = {**_identity(dark_image, dark_identity), "file_metadata": dark_file_meta,
-                     "effective_metadata": dark_effective, "processing": dark_processing}
+        dark_image, dark_processing, dark_effective, dark_info = _load_dark(dark, dark_metadata)
+        _match_dark(dark_image.shape, dark_processing, dark_effective, image.shape, start, group,
+                    detector.detector_id, effective)
     elif dark_metadata is not None:
         raise InputError("dark_metadata requires a dark image")
 
@@ -545,25 +609,10 @@ def q_distribution(
         with np.errstate(over="raise", invalid="ignore", divide="raise"):
             for ys, xs in _blocks(bounds, mask):
                 q = _q(roi_to_detector_pixels(np.column_stack((xs, ys)), start, group), detector, depth, energy)
-                # Compare in Q coordinates before division to avoid overflowing
-                # a floating bin index for an explicit, very narrow distant grid.
-                nearby = (q >= q_first-step) & (q <= q_last+step)
-                rounded = _round_igor((q[nearby]-q_first)/step)
-                kept = (rounded >= 0) & (rounded < n)
-                positions = np.flatnonzero(nearby)[kept]
+                positions, indices = _assign(q, q_first, q_last, step, n)
                 selected += len(q)
                 outside += len(q)-len(positions)
-                indices = rounded[kept].astype(np.int64)
-                values = image[ys[positions], xs[positions]].astype(np.float64)
-                if dark_image is not None:
-                    values -= dark_image[ys[positions], xs[positions]].astype(np.float64)
-                invalid = ~np.isfinite(values)
-                block_sum = np.bincount(indices, weights=np.where(invalid, 0, values), minlength=n)
-                if not np.isfinite(block_sum).all():
-                    raise InputError("finite intensity sum overflows float64")
-                sums += block_sum
-                counts += np.bincount(indices, minlength=n)
-                bad += np.bincount(indices[invalid], minlength=n)
+                _accumulate(image, dark_image, ys[positions], xs[positions], indices, sums, counts, bad)
             sums *= normalization_info["factor"]
     except FloatingPointError as error:
         raise InputError("finite intensity arithmetic overflows float64") from error

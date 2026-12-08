@@ -1,8 +1,8 @@
-# Plot intensity versus Q from a monochromatic image
+# Reduce monochromatic images and energy scans to intensity versus Q
 
-Use {func}`~lauelab.energy.q_distribution` to calculate mean intensity versus scattering-vector magnitude Q from one monochromatic detector image. The result contains intensity sums, pixel counts, nonfinite-pixel counts, and processing settings. Q is in `1/nm`, including the factor of two pi.
+Use {func}`~lauelab.energy.q_distribution` to calculate mean intensity versus scattering-vector magnitude Q from one monochromatic detector image. Use {func}`~lauelab.energy.q_scan` to reduce the frames of an energy scan to one such profile per sample position, and {func}`~lauelab.energy.fit_q_peaks` to fit a peak to each profile and calculate lattice strain from a reference d-spacing. Results contain intensity sums, pixel counts, nonfinite-pixel counts, and processing settings. Q is in `1/nm`, including the factor of two pi.
 
-You need the image's photon energy and calibrated detector geometry. The calculation runs in Python without crystal indexing or an Igor installation. It processes one image and does not fit peaks, calculate strain, or construct volumes.
+You need each image's photon energy and calibrated detector geometry. The calculations run in Python without crystal indexing or an Igor installation. They do not construct reciprocal-space volumes.
 
 ## Run the synthetic example
 
@@ -65,6 +65,7 @@ Photon energy must be finite and positive. The `energy_kev` argument takes prece
 
 Confirm monochromatic illumination with reliable `mono_mode="monochromatic"` metadata or an explicit `monochromatic=True` declaration. An `incident_energy` value alone is insufficient. If white-beam mode is recorded in either the file or supplied metadata, pass both `monochromatic=True` and a nonempty `monochromatic_reason`. This requirement applies even when you override the photon energy or mode metadata.
 
+(energy-corrections)=
 ## Choose corrections
 
 Choose a normalization mode. The default is `normalization="i0"`; all quantities required by the selected mode must be positive and finite:
@@ -119,3 +120,99 @@ Saving, validation and loading check the selection and calibration settings. The
 Use {func}`~lauelab.energy.export_q_distribution_csv` to write five numeric columns with comment lines identifying units and normalization. Skip lines beginning with `#` when reading the CSV. Both export functions raise `FileExistsError` for an existing destination unless you pass `overwrite=True`.
 
 See the [API reference](../reference/energy.md) for signatures, the [format description](../development/energy-format.md) for the file layout, and the [algorithm](../concepts/algorithms/energy.md) for equations and validation evidence.
+
+(energy-scan)=
+## Reduce an energy scan
+
+An energy scan measures the same sample position at a series of photon energies. A pixel at a fixed scattering angle samples a different Q at each energy, so the frames of one position together fill a Q range wider than one frame covers. {func}`~lauelab.energy.q_scan` assigns every included pixel of every frame to one shared grid of Q centers and adds the samples of the frames that belong to the same position. The mean of a bin is the sum of the normalized, dark-corrected samples divided by their number.
+
+The example below gives the synthetic ring image four energies and two sample positions in place of measured frames, so that it runs without a beamline file:
+
+```python
+from lauelab.energy import q_scan, save_q_scan, load_q_scan
+
+frames = [data / "rings.h5"] * 4
+metadata = [
+    {"energy_kev": 11.98, "sample_position": (0.0, 0.0, 0.0)},
+    {"energy_kev": 12.00, "sample_position": (0.0, 0.0, 0.0)},
+    {"energy_kev": 12.04, "sample_position": (5.0, 0.0, 0.0)},
+    {"energy_kev": 12.06, "sample_position": (5.0, 0.0, 0.0)},
+]
+scan = q_scan(
+    frames,
+    geometry=data / "geometry.xml",
+    metadata=metadata,
+    dark=data / "dark.h5",
+    mask=load_mask(data / "mask.h5"),
+    roi=(5, 73, 7, 91),
+)
+assert scan.intensity_mean.shape == (2, len(scan.q_nm_inv))
+assert scan.frame_position_index.tolist() == [0, 0, 1, 1]
+np.testing.assert_array_equal(scan.sample_position_um[:, 0], [0.0, 5.0])
+
+with TemporaryDirectory() as output:
+    path = save_q_scan(scan, Path(output) / "scan.h5")
+    reopened = load_q_scan(path)
+    np.testing.assert_array_equal(reopened.intensity_mean, scan.intensity_mean)
+```
+
+`scan.intensity_mean` has shape `(n_positions, n_q)`. `scan.sample_position_um` and `scan.depth_um` contain the coordinates of each position. Arrays whose names begin with `frame_` contain one value per input frame: the position it belongs to, its energy, the depth used for Q, its recorded sample position, its normalization factor and its number of pixels on the grid. `scan.provenance["frames"]` identifies each frame's file, point, depth index and content hash.
+
+### Select the frames
+
+Pass a {class}`~lauelab.reconstruct.ScanReader` to reduce every depth of every point of a reconstructed energy-wire scan, in manifest order and then by increasing depth index, for example `q_scan(ScanReader("scan.h5"), geometry="geometry.xml", normalization="none")`. Every point must be complete. To reduce part of a running scan, pass a list of {class}`~lauelab.indexing.ScanFrame` references instead. You can also pass a list of 34-ID-E HDF5 frame paths or 2D arrays, or mix the three kinds.
+
+All frames must have the same stored shape, start, group, detector and intensity units. One `roi`, `mask` and `dark` apply to every frame; the dark must match each frame as described in {ref}`Choose corrections <energy-corrections>`.
+
+Each frame's energy, normalization quantities and recorded sample position come from its file. `metadata` overlays them: pass one mapping for every frame, or a sequence with one mapping per frame. The `sample_position` key is the recorded `(x, y, z)` in µm. `depth` is one value for every frame or a sequence with one value per frame; it overrides stored depths. A frame without a stored or explicit depth uses zero for Q.
+
+Normalization is calculated for each frame from its own metadata. A reconstructed point records one monitor value per raw wire-scan frame, and the default `normalization="i0"` raises `InputError` for such a vector. If the reconstruction already normalized the intensities, select `normalization="none"` or `"exposure"`. Otherwise supply one scalar `i0_counts` per frame in `metadata`, and one scalar `scaler_count_time_seconds` when the point also records a vector of count times.
+
+### Define the positions
+
+By default, frames belong to the same position when their recorded `x`, `y`, `z` and depth agree. Along each coordinate, the sorted values are divided where two adjacent values differ by more than `position_tolerance_um` (default 0.1 µm). If one resulting group spans more than the tolerance, the function raises `InputError`: the coordinate drifts continuously, or the tolerance is coarser than the scan step. A coordinate that no frame records does not divide the frames; when no frame records any of the `group_by` coordinates and there is more than one frame, the function raises `InputError`; pass `group_by=()` to pool every frame. A coordinate recorded for some frames but not for others raises `InputError`.
+
+Use `group_by` to select the coordinates that define a position: `group_by=("depth",)` adds every lateral position at each depth, and `group_by=()` adds every frame into one profile. To define positions yourself, pass `position_labels` with one `str` or `int` label per frame instead of `group_by`. Positions are ordered by their first frame.
+
+The position coordinate along each axis is the mean of its frames' values when they all record it and agree within the tolerance; otherwise it is NaN, because a mean of different locations is not a measured location. `depth_um` is NaN for a position whose frames record no depth, even though Q was calculated at zero depth.
+
+### Choose the Q grid
+
+Pass `q_first`, `q_last` and `q_points` to specify the centers explicitly, as for one image. Frames whose pixels all fall outside an explicit grid are allowed and listed in `provenance["diagnostics"]["frames_outside_grid"]`.
+
+Omit the three values for the automatic grid. Its endpoints are the smallest and largest pixel Q over all frames. Its spacing is 1.1 times the largest of three Q steps at the highest energy: one stored pixel in x, one stored pixel in y at the ROI midpoint, and the step that the energy increment causes at that pixel. [The algorithm](../concepts/algorithms/energy.md) defines these quantities. The allocation limit `max_bins` applies to `n_positions × n_q`, default 20,000,000.
+
+Frames whose selected pixels are all zero are included and listed in `provenance["diagnostics"]["all_zero_frames"]`. Check this list for shuttered or failed acquisitions.
+
+(energy-fit)=
+## Fit the peaks and calculate strain
+
+{func}`~lauelab.energy.fit_q_peaks` fits one peak and a constant background to every profile. It takes arrays, so it fits a {class}`~lauelab.energy.QScan`, a {class}`~lauelab.energy.QDistribution` or profiles from another source:
+
+```python
+from lauelab.energy import fit_q_peaks
+
+d0_nm = 2 * np.pi / 6.5   # reference spacing of the reflection, nm
+fits = fit_q_peaks(scan.q_nm_inv, scan.intensity_mean, shape="gaussian",
+                   window=(5.6, 7.4), d0_nm=d0_nm)
+assert fits.success.all() and fits.errors_valid.all()
+assert fits.strain.shape == (2,)
+# The second position's frames have higher energies, so its ring is at higher Q:
+# a smaller spacing and a more negative strain.
+assert fits.center_nm_inv[1] > fits.center_nm_inv[0] and fits.strain[1] < fits.strain[0]
+for (x, y, z), strain, error in zip(scan.sample_position_um, fits.strain, fits.strain_error):
+    print(f"x={x:g} um: strain {strain:.2e} +/- {error:.1e}")
+
+single = fit_q_peaks(profile.q_nm_inv, profile.intensity_mean, shape="gaussian", window=(5.6, 7.4))
+assert single.center_nm_inv.shape == ()
+```
+
+Every result array has the leading shape of the intensity: `(n_positions,)` for a scan and `()` for one profile. `status` is `"fitted"`, `"no_peak"`, `"too_few_points"` or `"failed"`; values of unfitted profiles are NaN. A profile that cannot be fitted does not raise an exception. A fit whose amplitude is not positive is `"no_peak"`. `"fitted"` does not mean that a peak is present: noise can be fitted too, so compare `amplitude` with `amplitude_error`.
+
+`shape` selects `"lorentzian"` (the Igor default), `"gaussian"` or `"voigt"`. `amplitude` is the height above the background at the center, `area` is the integral above the background in intensity units × `1/nm`, and `fwhm_nm_inv` is the full width at half maximum. For a Voigt profile, `gaussian_fwhm_nm_inv` and `lorentzian_fwhm_nm_inv` contain the component widths.
+
+`window=(q_lo, q_hi)` fits the points in that Q range for every profile. Without `window`, each profile's points from its maximum to the first point below half maximum on each side are fitted, as in Igor. A wide window with other reflections or a sloping background in it changes the fitted center; select a window around one reflection.
+
+With `d0_nm`, `strain` is $d/d_0-1=Q_0/Q_c-1$, where $Q_0=2\pi/d_0$ and $Q_c$ is the fitted center. Positive strain is tensile: the spacing of the diffracting planes is larger than the reference. It is the normal strain along the scattering vector of the selected reflection only, not a strain tensor.
+
+`*_error` values are standard errors calculated from the fit residuals of an unweighted fit; they are not calibrated measurement uncertainties. They are conditional on the reflection assignment, the reference spacing, the photon energy and the geometry calibration. `errors_valid` is false, and the errors are NaN, when the fit has no residual degrees of freedom, a singular Jacobian or a width at its lower bound; the fitted values remain.
